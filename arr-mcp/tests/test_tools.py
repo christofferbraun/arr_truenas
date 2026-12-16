@@ -355,6 +355,7 @@ async def test_title_status_series_and_ambiguous_movie() -> None:
         {
             ("GET", "/api/v3/series/lookup"): [series],
             ("GET", "/api/v3/series/5"): series,
+            ("GET", "/api/v3/episode"): [],
             ("GET", "/api/v3/queue"): {
                 "records": [
                     {
@@ -391,9 +392,22 @@ async def test_title_status_series_and_ambiguous_movie() -> None:
         assert status["percent_of_episodes"] == 80
         assert status["size"] == "5.0 GiB"
         assert status["seasons"] == [
-            {"season_number": 1, "episode_count": 6, "episode_file_count": 6, "monitored": True},
-            {"season_number": 2, "episode_count": 22, "episode_file_count": 2, "monitored": False},
+            {
+                "season_number": 1,
+                "episode_count": 6,
+                "episode_file_count": 6,
+                "monitored": True,
+                "unmonitored_episodes": [],
+            },
+            {
+                "season_number": 2,
+                "episode_count": 22,
+                "episode_file_count": 2,
+                "monitored": False,
+                "unmonitored_episodes": [],
+            },
         ]
+        assert status["next_airing"] is None
         assert len(status["queue"]) == 1
         assert "Dundies" in status["queue"][0]["title"]
         ambiguous = await call(server, "get_title_status", {"kind": "movie", "title": "matrix"})
@@ -402,6 +416,110 @@ async def test_title_status_series_and_ambiguous_movie() -> None:
     finally:
         await sonarr.aclose()
         await radarr.aclose()
+
+
+async def test_series_status_lists_unmonitored_episodes_and_next_airing() -> None:
+    series = dict(
+        OFFICE,
+        title="Blue Box",
+        year=2024,
+        tvdbId=429934,
+        id=8,
+        monitored=True,
+        seriesType="anime",
+        statistics={"episodeFileCount": 0, "episodeCount": 35, "totalEpisodeCount": 37},
+        seasons=[
+            {
+                "seasonNumber": 2,
+                "monitored": True,
+                "statistics": {"totalEpisodeCount": 37, "episodeCount": 35, "episodeFileCount": 0},
+            }
+        ],
+    )
+    episodes = [
+        {
+            "seasonNumber": 2,
+            "episodeNumber": 12,
+            "title": "Skipped",
+            "airDateUtc": "2001-01-01T00:00:00Z",
+            "monitored": False,
+        },
+        {
+            "seasonNumber": 2,
+            "episodeNumber": 1,
+            "title": "Already aired",
+            "airDateUtc": "2001-01-02T00:00:00Z",
+            "monitored": True,
+        },
+        {
+            "seasonNumber": 2,
+            "episodeNumber": 36,
+            "title": "Not monitored yet",
+            "airDate": "2099-01-01",
+            "monitored": False,
+        },
+        {
+            "seasonNumber": 2,
+            "episodeNumber": 37,
+            "title": "Later",
+            "airDateUtc": "2099-06-01T00:00:00Z",
+            "monitored": True,
+        },
+    ]
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [series],
+            ("GET", "/api/v3/series/8"): series,
+            ("GET", "/api/v3/episode"): episodes,
+            ("GET", "/api/v3/queue"): {"records": []},
+        },
+        {},
+    )
+    try:
+        status = await call(server, "get_title_status", {"kind": "series", "tvdb_id": 429934})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    season = status["seasons"][0]
+    assert season["episode_count"] == 37
+    assert [episode["episode_number"] for episode in season["unmonitored_episodes"]] == [12, 36]
+    assert season["unmonitored_episodes"][0] == {
+        "season_number": 2,
+        "episode_number": 12,
+        "title": "Skipped",
+        "air_date": "2001-01-01T00:00:00Z",
+        "monitored": False,
+    }
+    assert season["unmonitored_episodes"][1]["title"] == "Not monitored yet"
+    assert season["unmonitored_episodes"][1]["air_date"] == "2099-01-01"
+    assert status["next_airing"]["episode_number"] == 36
+    assert status["next_airing"]["monitored"] is False
+    assert "2 episodes are not monitored" in status["message"]
+    assert "S02E36" in status["message"]
+    episode_get = next(request for request in sonarr_rec.requests if request.url.path == "/api/v3/episode")
+    assert episode_get.url.params["seriesId"] == "8"
+
+
+async def test_series_status_keeps_the_series_when_episode_list_fails() -> None:
+    series = dict(OFFICE, id=5, monitored=True, statistics={"episodeFileCount": 1, "episodeCount": 6})
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [series],
+            ("GET", "/api/v3/series/5"): series,
+            ("GET", "/api/v3/queue"): {"records": []},
+        },
+        {},
+    )
+    try:
+        status = await call(server, "get_title_status", {"kind": "series", "tvdb_id": 73244})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert status["in_library"] is True
+    assert status["episode_count"] == 6
+    assert status["seasons"][0]["unmonitored_episodes"] == []
+    assert status["next_airing"] is None
+    assert "GET /api/v3/episode" in status["message"]
 
 
 async def test_unreachable_arr_is_a_tool_error() -> None:
@@ -972,15 +1090,6 @@ async def test_indexer_status_includes_anime_category_failures_and_health() -> N
                     ],
                 }
             ],
-            ("GET", "/api/v3/indexerstatus"): [
-                {
-                    "indexerId": 3,
-                    "disabledTill": "2026-12-16T12:00:00Z",
-                    "mostRecentFailure": "2026-12-16T11:00:00Z",
-                    "initialFailure": "2026-12-16T10:00:00Z",
-                    "escalationLevel": 2,
-                }
-            ],
             ("GET", "/api/v3/health"): [
                 {
                     "source": "IndexerLongTermStatusCheck",
@@ -992,7 +1101,6 @@ async def test_indexer_status_includes_anime_category_failures_and_health() -> N
         },
         {
             ("GET", "/api/v3/indexer"): [],
-            ("GET", "/api/v3/indexerstatus"): [],
             ("GET", "/api/v3/health"): [],
         },
     )
@@ -1008,15 +1116,17 @@ async def test_indexer_status_includes_anime_category_failures_and_health() -> N
     assert nyaa["enabled"] is True
     assert 5070 in nyaa["categories"]
     assert nyaa["anime_categories"] == [5070]
-    assert body["sonarr_failures"][0]["indexer_id"] == 3
-    assert body["sonarr_failures"][0]["disabled_till"] == "2026-12-16T12:00:00Z"
+    assert body["source"] == "both"
+    assert body["sonarr_failures"] == []
+    assert body["radarr_failures"] == []
+    assert "indexerstatus" in body["message"]
     assert len(body["sonarr_health"]) == 1
     assert body["sonarr_health"][0]["type"] == "warning"
     assert body["errors"] == []
 
 
-async def test_indexer_status_keeps_indexers_when_status_endpoint_is_missing() -> None:
-    server, _s, _r, sonarr, radarr = stack(
+async def test_indexer_status_sonarr_only_explains_null_radarr() -> None:
+    server, sonarr_rec, radarr_rec, sonarr, radarr = stack(
         {
             ("GET", "/api/v3/indexer"): [{"id": 1, "name": "Nyaa", "enableRss": True, "protocol": "torrent"}],
             ("GET", "/api/v3/health"): [],
@@ -1028,9 +1138,69 @@ async def test_indexer_status_keeps_indexers_when_status_endpoint_is_missing() -
     finally:
         await sonarr.aclose()
         await radarr.aclose()
+    assert body["source"] == "sonarr"
     assert body["sonarr"][0]["name"] == "Nyaa"
     assert body["sonarr"][0]["enabled"] is True
-    assert any("indexerstatus" in error for error in body["errors"])
+    assert body["radarr"] is None
+    assert "Radarr was not requested" in body["message"]
+    assert body["errors"] == []
+    assert body["sonarr_failures"] == []
+    assert not any(request.url.path == "/api/v3/indexerstatus" for request in sonarr_rec.requests)
+    assert radarr_rec.requests == []
+
+
+async def test_indexer_status_names_failed_endpoint_and_keeps_the_rest() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/indexer"): [{"id": 1, "name": "Nyaa", "enableRss": True, "protocol": "torrent"}],
+        },
+        {
+            ("GET", "/api/v3/indexer"): [{"id": 2, "name": "1337x", "enableRss": True, "protocol": "torrent"}],
+            ("GET", "/api/v3/health"): [
+                {"source": "IndexerStatusCheck", "type": "warning", "message": "Indexers unavailable: 1337x"},
+            ],
+        },
+    )
+    try:
+        body = await call(server, "get_indexer_status", {})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["sonarr"][0]["name"] == "Nyaa"
+    assert body["sonarr_health"] == []
+    assert body["radarr"][0]["name"] == "1337x"
+    assert body["radarr_health"][0]["source"] == "IndexerStatusCheck"
+    assert body["errors"] == [
+        "Sonarr GET /api/v3/health failed: Sonarr returned HTTP 404: unexpected ('GET', '/api/v3/health')"
+    ]
+
+
+async def test_indexer_list_failure_keeps_health() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/health"): [
+                {
+                    "source": "IndexerStatusCheck",
+                    "type": "warning",
+                    "message": "Indexers unavailable due to failures",
+                }
+            ],
+        },
+        {
+            ("GET", "/api/v3/indexer"): [],
+            ("GET", "/api/v3/health"): [],
+        },
+    )
+    try:
+        body = await call(server, "get_indexer_status", {})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["sonarr"] is None
+    assert body["sonarr_health"][0]["message"] == "Indexers unavailable due to failures"
+    assert body["radarr"] == []
+    assert any("GET /api/v3/indexer failed" in error for error in body["errors"])
+    assert all("health" not in error for error in body["errors"])
 
 
 async def test_history_includes_grabs_and_failures() -> None:

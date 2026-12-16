@@ -21,11 +21,26 @@ class MovieSearch(BaseModel):
     results: list[MovieMatch]
 
 
+class EpisodeInfo(BaseModel):
+    season_number: int
+    episode_number: int
+    title: str | None = None
+    air_date: str | None = Field(
+        default=None,
+        description="Sonarr airDateUtc when present, otherwise the calendar airDate.",
+    )
+    monitored: bool | None = None
+
+
 class SeasonInfo(BaseModel):
     season_number: int
     episode_count: int | None = None
     episode_file_count: int | None = None
     monitored: bool | None = None
+    unmonitored_episodes: list[EpisodeInfo] = Field(
+        default_factory=list,
+        description="Episodes in this season with monitored false. Populated by get_title_status for a series already in Sonarr.",
+    )
 
 
 class SeriesMatch(BaseModel):
@@ -212,6 +227,10 @@ class TitleStatus(BaseModel):
     total_episode_count: int | None = None
     percent_of_episodes: float | None = None
     seasons: list[SeasonInfo] = Field(default_factory=list)
+    next_airing: EpisodeInfo | None = Field(
+        default=None,
+        description="Soonest episode whose air time is still in the future, including episodes that are not monitored.",
+    )
     queue: list[QueueItem] = Field(default_factory=list)
     message: str
 
@@ -295,13 +314,30 @@ class HealthItem(BaseModel):
 
 
 class IndexerStatusReport(BaseModel):
-    sonarr: list[IndexerInfo] | None = None
-    radarr: list[IndexerInfo] | None = None
-    sonarr_failures: list[IndexerFailure] = Field(default_factory=list)
-    radarr_failures: list[IndexerFailure] = Field(default_factory=list)
+    source: Literal["sonarr", "radarr", "both"]
+    sonarr: list[IndexerInfo] | None = Field(
+        default=None,
+        description="Null when Sonarr was not queried, or when GET /api/v3/indexer failed. An empty list means Sonarr has no indexers.",
+    )
+    radarr: list[IndexerInfo] | None = Field(
+        default=None,
+        description="Null when Radarr was not queried, or when GET /api/v3/indexer failed. An empty list means Radarr has no indexers.",
+    )
+    sonarr_failures: list[IndexerFailure] = Field(
+        default_factory=list,
+        description="Always empty. Sonarr does not implement GET /api/v3/indexerstatus. Indexer backoff is in sonarr_health.",
+    )
+    radarr_failures: list[IndexerFailure] = Field(
+        default_factory=list,
+        description="Always empty. Radarr does not implement GET /api/v3/indexerstatus. Indexer backoff is in radarr_health.",
+    )
     sonarr_health: list[HealthItem] = Field(default_factory=list)
     radarr_health: list[HealthItem] = Field(default_factory=list)
-    errors: list[str] = Field(default_factory=list)
+    message: str
+    errors: list[str] = Field(
+        default_factory=list,
+        description="One entry per failed endpoint. The path is in the text. Other fields from successful calls are still filled.",
+    )
 
 
 class HistoryEvent(BaseModel):
