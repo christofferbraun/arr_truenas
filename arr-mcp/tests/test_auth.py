@@ -93,6 +93,8 @@ async def test_bearer_lists_tools() -> None:
             "search_series",
             "add_movie",
             "add_series",
+            "monitor_series_seasons",
+            "remove_queue_item",
             "list_quality_profiles",
             "list_root_folders",
             "get_queue",

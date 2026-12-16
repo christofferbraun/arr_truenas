@@ -310,6 +310,9 @@ async def test_profiles_roots_queue_and_calendar() -> None:
         assert roots["sonarr"][0]["free_space"] == "1.0 GiB"
         queue = await call(server, "get_queue", {})
         assert queue["items"][0]["title"] == "The Office S01E02 Diversity Day"
+        assert queue["items"][0]["status"] == "downloading"
+        assert queue["items"][0]["tracked_download_state"] == "downloading"
+        assert queue["items"][0]["stalled"] is False
         assert queue["items"][0]["progress_percent"] == 75.0
         assert queue["items"][0]["time_left"] == "00:05:00"
         calendar = await call(server, "get_calendar", {"days": 7})
@@ -335,6 +338,18 @@ async def test_title_status_series_and_ambiguous_movie() -> None:
             "sizeOnDisk": 5 * 1024**3,
             "percentOfEpisodes": 80,
         },
+        seasons=[
+            {
+                "seasonNumber": 1,
+                "monitored": True,
+                "statistics": {"totalEpisodeCount": 6, "episodeCount": 6, "episodeFileCount": 6},
+            },
+            {
+                "seasonNumber": 2,
+                "monitored": False,
+                "statistics": {"totalEpisodeCount": 22, "episodeCount": 22, "episodeFileCount": 2},
+            },
+        ],
     )
     server, _s, _r, sonarr, radarr = stack(
         {
@@ -375,6 +390,10 @@ async def test_title_status_series_and_ambiguous_movie() -> None:
         assert status["episode_count"] == 10
         assert status["percent_of_episodes"] == 80
         assert status["size"] == "5.0 GiB"
+        assert status["seasons"] == [
+            {"season_number": 1, "episode_count": 6, "episode_file_count": 6, "monitored": True},
+            {"season_number": 2, "episode_count": 22, "episode_file_count": 2, "monitored": False},
+        ]
         assert len(status["queue"]) == 1
         assert "Dundies" in status["queue"][0]["title"]
         ambiguous = await call(server, "get_title_status", {"kind": "movie", "title": "matrix"})
@@ -413,3 +432,388 @@ async def test_one_down_app_does_not_hide_the_other_queue() -> None:
         await radarr.aclose()
     assert queue["items"] == []
     assert any("Sonarr" in error for error in queue["errors"])
+
+
+SHOW = dict(
+    OFFICE,
+    seasons=[
+        {"seasonNumber": 0, "monitored": False, "statistics": {"totalEpisodeCount": 3, "episodeFileCount": 0}},
+        {"seasonNumber": 1, "monitored": False, "statistics": {"episodeCount": 6, "episodeFileCount": 0}},
+        {"seasonNumber": 2, "monitored": False, "statistics": {"totalEpisodeCount": 22, "episodeFileCount": 0}},
+    ],
+)
+
+
+def commands(recorder: Recorder) -> list[dict]:
+    bodies = []
+    for request in recorder.requests:
+        if request.method == "POST" and request.url.path == "/api/v3/command":
+            bodies.append(json.loads(request.content))
+    return bodies
+
+
+async def test_search_series_includes_season_episode_counts() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {("GET", "/api/v3/series/lookup"): [SHOW]},
+        {},
+    )
+    try:
+        body = await call(server, "search_series", {"query": "office"})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    seasons = body["results"][0]["seasons"]
+    assert [season["season_number"] for season in seasons] == [0, 1, 2]
+    assert seasons[0]["episode_count"] == 3
+    assert seasons[1]["episode_count"] == 6
+    assert seasons[2]["episode_count"] == 22
+
+
+async def test_add_series_selected_seasons_are_monitored_and_searched() -> None:
+    posted: list[dict] = []
+
+    def capture(request: httpx.Request) -> dict:
+        posted.append(json.loads(request.content))
+        return {"id": 11, "title": "The Office"}
+
+    def command(_request: httpx.Request) -> dict:
+        return {"name": "SeasonSearch"}
+
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [SHOW],
+            ("GET", "/api/v3/qualityprofile"): PROFILES,
+            ("GET", "/api/v3/rootfolder"): SONARR_ROOTS,
+            ("POST", "/api/v3/series"): capture,
+            ("POST", "/api/v3/command"): command,
+        },
+        {},
+    )
+    try:
+        added = await call(server, "add_series", {"tvdb_id": 73244, "seasons": [2, 2], "monitor": "future"})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert added["added"] is True
+    assert added["monitor"] == "selected"
+    assert added["seasons_monitored"] == [2]
+    assert added["search_started"] is True
+    assert added["root_folder"] == "/tv"
+    body = posted[0]
+    assert body["addOptions"] == {"searchForMissingEpisodes": False, "monitor": "skip"}
+    assert body["seasons"] == [
+        {"seasonNumber": 0, "monitored": False},
+        {"seasonNumber": 1, "monitored": False},
+        {"seasonNumber": 2, "monitored": True},
+    ]
+    assert commands(sonarr_rec) == [{"name": "SeasonSearch", "seriesId": 11, "seasonNumber": 2}]
+
+
+async def test_add_series_selected_seasons_can_skip_search() -> None:
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [SHOW],
+            ("GET", "/api/v3/qualityprofile"): PROFILES,
+            ("GET", "/api/v3/rootfolder"): SONARR_ROOTS,
+            ("POST", "/api/v3/series"): {"id": 11},
+        },
+        {},
+    )
+    try:
+        added = await call(server, "add_series", {"tvdb_id": 73244, "seasons": [1], "search": False})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert added["search_started"] is False
+    assert added["seasons_monitored"] == [1]
+    assert commands(sonarr_rec) == []
+
+
+async def test_add_series_rejects_unknown_or_empty_seasons() -> None:
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [SHOW],
+            ("GET", "/api/v3/qualityprofile"): PROFILES,
+            ("GET", "/api/v3/rootfolder"): SONARR_ROOTS,
+        },
+        {},
+    )
+    try:
+        with pytest.raises(ToolError, match="not on this series"):
+            await call(server, "add_series", {"tvdb_id": 73244, "seasons": [9]})
+        with pytest.raises(ToolError, match="seasons is empty"):
+            await call(server, "add_series", {"tvdb_id": 73244, "seasons": []})
+        assert not any(request.method == "POST" for request in sonarr_rec.requests)
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+
+
+async def test_add_series_existing_show_points_at_season_tool() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [dict(SHOW, id=5)],
+            ("GET", "/api/v3/qualityprofile"): PROFILES,
+            ("GET", "/api/v3/rootfolder"): SONARR_ROOTS,
+        },
+        {},
+    )
+    try:
+        added = await call(server, "add_series", {"tvdb_id": 73244, "seasons": [2]})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert added["added"] is False
+    assert "monitor_series_seasons" in added["message"]
+
+
+async def test_monitor_series_seasons_updates_only_requested_seasons() -> None:
+    stored = dict(
+        SHOW,
+        id=5,
+        monitored=False,
+        statistics={"episodeFileCount": 6},
+        seasons=[
+            {"seasonNumber": 1, "monitored": True, "statistics": {"episodeFileCount": 6}},
+            {"seasonNumber": 2, "monitored": False},
+        ],
+    )
+    put_bodies: list[dict] = []
+
+    def capture(request: httpx.Request) -> dict:
+        put_bodies.append(json.loads(request.content))
+        return {"id": 5}
+
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [stored],
+            ("GET", "/api/v3/series/5"): stored,
+            ("PUT", "/api/v3/series/5"): capture,
+            ("POST", "/api/v3/command"): {"status": "started"},
+        },
+        {},
+    )
+    try:
+        updated = await call(server, "monitor_series_seasons", {"tvdb_id": 73244, "seasons": [2]})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert updated["search_started"] is True
+    assert updated["seasons"] == [2]
+    assert put_bodies[0]["monitored"] is True
+    assert put_bodies[0]["seasons"] == [
+        {"seasonNumber": 1, "monitored": True},
+        {"seasonNumber": 2, "monitored": True},
+    ]
+    assert "statistics" not in put_bodies[0]
+    assert commands(sonarr_rec) == [{"name": "SeasonSearch", "seriesId": 5, "seasonNumber": 2}]
+
+
+async def test_monitor_series_seasons_requires_the_library() -> None:
+    server, _s, _r, sonarr, radarr = stack({("GET", "/api/v3/series/lookup"): [SHOW]}, {})
+    try:
+        with pytest.raises(ToolError, match="not in Sonarr"):
+            await call(server, "monitor_series_seasons", {"tvdb_id": 73244, "seasons": [1]})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+
+
+def stalled_queue() -> dict:
+    return {
+        "totalRecords": 3,
+        "records": [
+            {
+                "id": 77,
+                "seriesId": 5,
+                "episodeId": 99,
+                "seasonNumber": 1,
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "downloading",
+                "errorMessage": "qBittorrent stalledDL, no seeds",
+                "statusMessages": [
+                    {"title": "The.Office.S01E02", "messages": ["qBittorrent stalledDL", "no seeds"]}
+                ],
+                "size": 1000,
+                "sizeleft": 1000,
+                "protocol": "torrent",
+                "downloadClient": "qBittorrent",
+                "series": {"id": 5, "title": "The Office", "tvdbId": 73244},
+                "episode": {"id": 99, "title": "Diversity Day", "seasonNumber": 1, "episodeNumber": 2},
+            },
+            {
+                "id": 78,
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "importPending",
+                "errorMessage": "Found matching series via grab history, but release was matched to series by ID",
+                "size": 500,
+                "sizeleft": 0,
+                "series": {"title": "The Office"},
+                "episode": {"seasonNumber": 1, "episodeNumber": 3, "title": "Health Care"},
+            },
+            {
+                "id": 79,
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "trackedDownloadState": "downloading",
+                "errorMessage": "",
+                "statusMessages": [{"title": "qBittorrent", "messages": ["stalledDL"]}],
+                "size": 100,
+                "sizeleft": 100,
+                "downloadClient": "qBittorrent",
+                "series": {"title": "The Office"},
+                "episode": {"seasonNumber": 2, "episodeNumber": 1, "title": "The Dundies"},
+            },
+        ],
+    }
+
+
+async def test_get_queue_marks_stalled_downloads() -> None:
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {("GET", "/api/v3/queue"): stalled_queue()},
+        {("GET", "/api/v3/queue"): {"records": []}},
+    )
+    try:
+        queue = await call(server, "get_queue", {"source": "sonarr"})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    stalled = queue["items"][0]
+    assert stalled["id"] == 77
+    assert stalled["status"] == "warning"
+    assert stalled["tracked_download_state"] == "downloading"
+    assert stalled["error_message"] == "qBittorrent stalledDL, no seeds"
+    assert stalled["stalled"] is True
+    assert stalled["download_client"] == "qBittorrent"
+    assert any("no seeds" in message for message in stalled["status_messages"])
+    warning = queue["items"][1]
+    assert warning["stalled"] is False
+    assert warning["error_message"].startswith("Found matching series")
+    message_only = queue["items"][2]
+    assert message_only["error_message"] is None
+    assert message_only["stalled"] is True
+    assert message_only["status_messages"] == ["qBittorrent: stalledDL"]
+    query = sonarr_rec.requests[0].url.params
+    assert query["includeSeries"] == "true"
+    assert query["includeEpisode"] == "true"
+
+
+async def test_remove_queue_item_can_blocklist_and_search() -> None:
+    def removed(_request: httpx.Request) -> dict:
+        return {}
+
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/queue"): stalled_queue(),
+            ("DELETE", "/api/v3/queue/77"): removed,
+            ("POST", "/api/v3/command"): {"name": "EpisodeSearch"},
+        },
+        {},
+    )
+    try:
+        result = await call(
+            server,
+            "remove_queue_item",
+            {"app": "sonarr", "queue_id": 77, "blocklist": True, "search": True},
+        )
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert result["removed"] is True
+    assert result["blocklisted"] is True
+    assert result["search_started"] is True
+    assert "Diversity Day" in result["title"]
+    deleted = next(request for request in sonarr_rec.requests if request.method == "DELETE")
+    assert deleted.url.params["removeFromClient"] == "true"
+    assert deleted.url.params["blocklist"] == "true"
+    assert deleted.url.params["skipRedownload"] == "true"
+    assert commands(sonarr_rec) == [{"name": "EpisodeSearch", "episodeIds": [99]}]
+
+
+async def test_remove_queue_item_without_search_does_not_command() -> None:
+    server, _s, radarr_rec, sonarr, radarr = stack(
+        {},
+        {
+            ("GET", "/api/v3/queue"): {
+                "records": [
+                    {
+                        "id": 4,
+                        "movieId": 12,
+                        "status": "warning",
+                        "trackedDownloadState": "downloading",
+                        "errorMessage": "qBittorrent stalledDL",
+                        "size": 100,
+                        "sizeleft": 100,
+                        "movie": {"id": 12, "title": "The Matrix", "year": 1999},
+                    }
+                ]
+            },
+            ("DELETE", "/api/v3/queue/4"): {},
+        },
+    )
+    try:
+        result = await call(
+            server,
+            "remove_queue_item",
+            {"app": "radarr", "queue_id": 4, "blocklist": False, "search": False},
+        )
+        with pytest.raises(ToolError, match="No radarr queue item"):
+            await call(server, "remove_queue_item", {"app": "radarr", "queue_id": 99})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert result["removed"] is True
+    assert result["search_started"] is False
+    assert result["blocklisted"] is False
+    assert result["title"] == "The Matrix (1999)"
+    assert commands(radarr_rec) == []
+    deleted = next(request for request in radarr_rec.requests if request.method == "DELETE")
+    assert deleted.url.params["blocklist"] == "false"
+
+
+async def test_remove_movie_queue_item_searches_again() -> None:
+    server, _s, radarr_rec, sonarr, radarr = stack(
+        {},
+        {
+            ("GET", "/api/v3/queue"): {
+                "records": [
+                    {
+                        "id": 4,
+                        "movieId": 12,
+                        "status": "warning",
+                        "trackedDownloadState": "downloading",
+                        "errorMessage": "no seeds",
+                        "movie": {"title": "The Matrix", "year": 1999},
+                    }
+                ]
+            },
+            ("DELETE", "/api/v3/queue/4"): {},
+            ("POST", "/api/v3/command"): {"name": "MoviesSearch"},
+        },
+    )
+    try:
+        result = await call(
+            server,
+            "remove_queue_item",
+            {"app": "radarr", "queue_id": 4, "blocklist": True, "search": True},
+        )
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert result["search_started"] is True
+    assert result["blocklisted"] is True
+    assert commands(radarr_rec) == [{"name": "MoviesSearch", "movieIds": [12]}]
+
+
+async def test_remove_queue_item_description_requires_confirmation() -> None:
+    server, _s, _r, sonarr, radarr = stack({}, {})
+    try:
+        tools = await server.list_tools()
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    remove = next(tool for tool in tools if tool.name == "remove_queue_item")
+    assert remove.description is not None
+    assert "only call after the user explicitly confirms" in remove.description.lower()

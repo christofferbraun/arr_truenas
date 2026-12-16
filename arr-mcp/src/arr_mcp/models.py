@@ -21,6 +21,13 @@ class MovieSearch(BaseModel):
     results: list[MovieMatch]
 
 
+class SeasonInfo(BaseModel):
+    season_number: int
+    episode_count: int | None = None
+    episode_file_count: int | None = None
+    monitored: bool | None = None
+
+
 class SeriesMatch(BaseModel):
     title: str
     year: int | None = None
@@ -30,6 +37,7 @@ class SeriesMatch(BaseModel):
     series_type: str | None = None
     status: str | None = None
     network: str | None = None
+    seasons: list[SeasonInfo] = Field(default_factory=list)
 
 
 class SeriesSearch(BaseModel):
@@ -57,8 +65,28 @@ class AddSeriesResult(BaseModel):
     tvdb_id: int
     series_type: str
     monitor: str
+    seasons_monitored: list[int] = Field(default_factory=list)
     quality_profile: str
     root_folder: str
+    search_started: bool
+    message: str
+
+
+class MonitorSeasonsResult(BaseModel):
+    title: str
+    year: int | None = None
+    tvdb_id: int
+    seasons: list[int]
+    search_started: bool
+    message: str
+
+
+class RemoveQueueResult(BaseModel):
+    removed: bool
+    app: Literal["sonarr", "radarr"]
+    queue_id: int
+    title: str
+    blocklisted: bool
     search_started: bool
     message: str
 
@@ -88,18 +116,44 @@ class RootFolderList(BaseModel):
 
 
 class QueueItem(BaseModel):
+    id: int | None = Field(default=None, description="Queue id. Pass this to remove_queue_item.")
     app: Literal["sonarr", "radarr"]
     title: str
-    status: str | None = None
-    tracked_download_status: str | None = None
-    tracked_download_state: str | None = None
+    status: str | None = Field(
+        default=None,
+        description="Queue status: downloading, queued, paused, completed, delay, warning, or failed.",
+    )
+    tracked_download_status: str | None = Field(
+        default=None,
+        description="ok, warning, or error. warning with a stalled message means the torrent is not moving.",
+    )
+    tracked_download_state: str | None = Field(
+        default=None,
+        description="trackedDownloadState, such as downloading or importPending. A stalled torrent often stays on downloading.",
+    )
+    error_message: str | None = Field(
+        default=None,
+        description="Raw errorMessage. Stalled qBittorrent downloads say stalledDL or no seeds here or in status_messages.",
+    )
+    status_messages: list[str] = Field(
+        default_factory=list,
+        description="Every queue status message, including the download client stall reason.",
+    )
+    stalled: bool = Field(
+        default=False,
+        description="True when status, trackedDownloadState, errorMessage, or status messages say stalled, stalledDL, no seeds, or no connections.",
+    )
     progress_percent: float | None = None
     size: str | None = None
     size_left: str | None = None
     time_left: str | None = None
     indexer: str | None = None
+    download_client: str | None = None
     protocol: str | None = None
-    error: str | None = None
+    error: str | None = Field(
+        default=None,
+        description="Short problem text: errorMessage, or the first status message when errorMessage is empty.",
+    )
 
 
 class QueueSnapshot(BaseModel):
@@ -132,6 +186,7 @@ class TitleCandidate(BaseModel):
     tmdb_id: int | None = None
     tvdb_id: int | None = None
     in_library: bool
+    seasons: list[SeasonInfo] = Field(default_factory=list)
 
 
 class TitleStatus(BaseModel):
@@ -156,5 +211,6 @@ class TitleStatus(BaseModel):
     episode_count: int | None = None
     total_episode_count: int | None = None
     percent_of_episodes: float | None = None
+    seasons: list[SeasonInfo] = Field(default_factory=list)
     queue: list[QueueItem] = Field(default_factory=list)
     message: str

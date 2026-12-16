@@ -51,7 +51,7 @@ The arr-mcp image is pulled from GHCR. It is published by the **Publish arr-mcp*
 
 [arr-mcp/](arr-mcp/) is a small Python MCP server (official MCP Python SDK, Streamable HTTP, stateless JSON responses). It was written for this stack instead of adopting a public arr MCP project: those servers are either stdio-only, unauthenticated by default, or they don't know that TV is `/tv` and anime is `/anime`. The image is built from this repo so TrueNAS only has to pull it.
 
-An assistant can search movies and series, add them (monitor all or future episodes, search on add, anime root folder), list quality profiles and root folders, read the download queue, read the upcoming calendar, and check whether a title is already in the library.
+An assistant can search movies and series (including season episode counts), add them (monitor all, future, or specific seasons, search on add, anime root folder), monitor extra seasons of a show already in Sonarr, list quality profiles and root folders, read the download queue (including stalled torrents), remove a queue item after you confirm, read the upcoming calendar, and check whether a title is already in the library.
 
 The server listens only on the docker bridge:
 
@@ -170,7 +170,7 @@ curl -sS \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-A working server returns JSON whose `result.tools` names include `search_movies`, `search_series`, `add_movie`, `add_series`, `list_quality_profiles`, `list_root_folders`, `get_queue`, `get_calendar`, and `get_title_status`. This call does not touch Sonarr or Radarr. Omitting the header returns HTTP 401 `{"error":"unauthorized"}`.
+A working server returns JSON whose `result.tools` names include `search_movies`, `search_series`, `add_movie`, `add_series`, `monitor_series_seasons`, `remove_queue_item`, `list_quality_profiles`, `list_root_folders`, `get_queue`, `get_calendar`, and `get_title_status`. This call does not touch Sonarr or Radarr. Omitting the header returns HTTP 401 `{"error":"unauthorized"}`.
 
 Before DNS is in place, the same request from the TrueNAS host (the docker bridge is reachable there) is:
 
