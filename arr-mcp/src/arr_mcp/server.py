@@ -27,8 +27,18 @@ from arr_mcp.models import (
     MovieSearch,
     QualityProfileInfo,
     QualityProfileList,
+    GrabReleaseResult,
+    HealthItem,
+    HistoryEvent,
+    HistoryResult,
+    IndexerFailure,
+    IndexerInfo,
+    IndexerStatusReport,
     QueueItem,
     QueueSnapshot,
+    RejectionReason,
+    ReleaseInfo,
+    ReleaseList,
     RemoveQueueResult,
     RootFolderInfo,
     RootFolderList,
@@ -38,6 +48,10 @@ from arr_mcp.models import (
     TitleCandidate,
     TitleStatus,
 )
+
+# Interactive release search asks every indexer. Sonarr and Radarr can take about 60s.
+RELEASE_TIMEOUT = 90.0
+RELEASE_SAMPLE = 40
 
 INSTRUCTIONS = """\
 Tools for Chris's Sonarr (TV) and Radarr (movies) library.
@@ -63,6 +77,12 @@ stalled is true for a stuck torrent, such as qBittorrent stalledDL or no seeds.
 
 remove_queue_item deletes a download from the queue and the download client.
 Only call it after the user explicitly confirms.
+
+If a search grabbed nothing, the queue is empty, or a series has no files, diagnose it
+before adding the title again. list_releases shows each release and why it was rejected
+(it can take up to 60 seconds). get_indexer_status shows search flags, anime category
+5070, indexer failures, and health warnings. get_history shows grabs, failures, and imports.
+grab_release downloads one listed release. Only call grab_release after the user explicitly confirms.
 
 If a title is already in the library, say so instead of adding it again.
 Use get_title_status for one title, get_queue for active downloads, and get_calendar
@@ -596,6 +616,170 @@ class Library:
             message=f"Removed {title} from the {app} queue, {block_note}, {search_note}.{search_failure}",
         )
 
+    async def list_releases(
+        self,
+        kind: Literal["movie", "series"],
+        tmdb_id: int | None,
+        tvdb_id: int | None,
+        season_number: int | None,
+        episode_id: int | None,
+    ) -> ReleaseList:
+        if kind == "movie":
+            if tvdb_id is not None or season_number is not None or episode_id is not None:
+                raise ToolError("Movies are searched by tmdb_id. Do not pass tvdb_id, season_number, or episode_id.")
+            if tmdb_id is None:
+                raise ToolError("Pass tmdb_id from search_movies.")
+            movie = await self._lookup_movie(tmdb_id)
+            title = str(movie.get("title") or "Untitled")
+            year = year_of(movie.get("year"))
+            labeled = _titled(title, year)
+            if not in_library(movie):
+                raise ToolError(f"{labeled} is not in Radarr, so there are no releases to list.")
+            movie_id = _positive_int(movie.get("id"))
+            if movie_id is None:
+                raise ToolError(f"{labeled} is in Radarr but has no movie id.")
+            payload = await self.radarr.get(
+                "/api/v3/release",
+                {"movieId": movie_id},
+                timeout=RELEASE_TIMEOUT,
+            )
+            return _release_list(
+                "radarr",
+                labeled,
+                _release_rows(payload),
+                tmdb_id=tmdb_id,
+            )
+        if tmdb_id is not None:
+            raise ToolError("Series are searched by tvdb_id, not tmdb_id.")
+        if tvdb_id is None:
+            raise ToolError("Pass tvdb_id from search_series.")
+        if season_number is not None and season_number < 0:
+            raise ToolError("season_number cannot be negative. Season 0 is specials.")
+        if episode_id is not None and episode_id <= 0:
+            raise ToolError("episode_id must be Sonarr's episode id, from a previous Sonarr response.")
+        if episode_id is None and season_number is None:
+            raise ToolError(
+                "Pass season_number or episode_id. Sonarr searches one season or one episode; "
+                "a series id alone is the RSS feed, not this show. Season numbers are on search_series "
+                "and get_title_status."
+            )
+        series = await self._lookup_series(tvdb_id)
+        title = str(series.get("title") or "Untitled")
+        year = year_of(series.get("year"))
+        labeled = _titled(title, year)
+        if not in_library(series):
+            raise ToolError(f"{labeled} is not in Sonarr, so there are no releases to list.")
+        series_id = _positive_int(series.get("id"))
+        if series_id is None:
+            raise ToolError(f"{labeled} is in Sonarr but has no series id.")
+        if episode_id is not None:
+            params: dict[str, Any] = {"episodeId": episode_id}
+            used_season = None
+        else:
+            params = {"seriesId": series_id, "seasonNumber": season_number}
+            used_season = season_number
+        payload = await self.sonarr.get("/api/v3/release", params, timeout=RELEASE_TIMEOUT)
+        return _release_list(
+            "sonarr",
+            labeled,
+            _release_rows(payload),
+            tvdb_id=tvdb_id,
+            season_number=used_season,
+            episode_id=episode_id,
+        )
+
+    async def get_indexer_status(self, source: Source) -> IndexerStatusReport:
+        report = IndexerStatusReport()
+        for name, client in self.clients(source):
+            indexers, error = await _optional_get(client, "/api/v3/indexer")
+            if error:
+                report.errors.append(error)
+            elif isinstance(indexers, list):
+                setattr(report, name, [_indexer_info(item) for item in indexers if isinstance(item, dict)])
+            else:
+                report.errors.append(f"{client.name} indexer list was not a list")
+            failures, error = await _optional_get(client, "/api/v3/indexerstatus")
+            if error:
+                report.errors.append(error)
+            else:
+                setattr(report, f"{name}_failures", _indexer_failures(failures))
+            health, error = await _optional_get(client, "/api/v3/health")
+            if error:
+                report.errors.append(error)
+            else:
+                setattr(report, f"{name}_health", _health_items(health))
+        return report
+
+    async def get_history(
+        self,
+        kind: Literal["movie", "series"],
+        tmdb_id: int | None,
+        tvdb_id: int | None,
+        limit: int,
+    ) -> HistoryResult:
+        if kind == "movie":
+            if tvdb_id is not None:
+                raise ToolError("Movies are looked up by tmdb_id, not tvdb_id.")
+            if tmdb_id is None:
+                raise ToolError("Pass tmdb_id from search_movies.")
+            movie = await self._lookup_movie(tmdb_id)
+            title = _titled(str(movie.get("title") or "Untitled"), year_of(movie.get("year")))
+            if not in_library(movie):
+                raise ToolError(f"{title} is not in Radarr, so it has no history.")
+            movie_id = _positive_int(movie.get("id"))
+            if movie_id is None:
+                raise ToolError(f"{title} is in Radarr but has no movie id.")
+            payload = await self.radarr.get(
+                "/api/v3/history",
+                {
+                    "page": 1,
+                    "pageSize": limit,
+                    "sortKey": "date",
+                    "sortDirection": "descending",
+                    "movieIds": movie_id,
+                },
+            )
+            return _history_result("radarr", title, payload)
+        if tmdb_id is not None:
+            raise ToolError("Series are looked up by tvdb_id, not tmdb_id.")
+        if tvdb_id is None:
+            raise ToolError("Pass tvdb_id from search_series.")
+        series = await self._lookup_series(tvdb_id)
+        title = _titled(str(series.get("title") or "Untitled"), year_of(series.get("year")))
+        if not in_library(series):
+            raise ToolError(f"{title} is not in Sonarr, so it has no history.")
+        series_id = _positive_int(series.get("id"))
+        if series_id is None:
+            raise ToolError(f"{title} is in Sonarr but has no series id.")
+        payload = await self.sonarr.get(
+            "/api/v3/history",
+            {
+                "page": 1,
+                "pageSize": limit,
+                "sortKey": "date",
+                "sortDirection": "descending",
+                "seriesIds": series_id,
+            },
+        )
+        return _history_result("sonarr", title, payload)
+
+    async def grab_release(self, app: Literal["sonarr", "radarr"], guid: str, indexer_id: int) -> GrabReleaseResult:
+        cleaned = guid.strip()
+        if not cleaned:
+            raise ToolError("guid is empty. Copy guid and indexer_id from a recent list_releases result.")
+        client = self.sonarr if app == "sonarr" else self.radarr
+        created = await client.post("/api/v3/release", {"guid": cleaned, "indexerId": indexer_id})
+        title = _optional_str(created.get("title")) if isinstance(created, dict) else None
+        label = title or cleaned
+        return GrabReleaseResult(
+            grabbed=True,
+            app=app,
+            guid=cleaned,
+            indexer_id=indexer_id,
+            title=title,
+            message=f"Sent {label} to the {app} download client.",
+        )
+
     async def list_quality_profiles(self, source: Source) -> QualityProfileList:
         result = QualityProfileList()
         for name, client in self.clients(source):
@@ -1107,6 +1291,281 @@ def _movie_calendar_entry(item: dict[str, Any]) -> CalendarEntry:
     )
 
 
+def _count_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _release_quality(record: dict[str, Any]) -> str | None:
+    quality = record.get("quality")
+    if not isinstance(quality, dict):
+        return None
+    inner = quality.get("quality")
+    if isinstance(inner, dict) and inner.get("name"):
+        return str(inner["name"])
+    if quality.get("name"):
+        return str(quality["name"])
+    return None
+
+
+def _age_label(hours: float | None) -> str | None:
+    if hours is None:
+        return None
+    if hours < 48:
+        return f"{hours:.1f} hours"
+    return f"{hours / 24:.1f} days"
+
+
+def _release_rows(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ToolError("Release search response was not a list")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _release_info(record: dict[str, Any]) -> ReleaseInfo:
+    rejections: list[str] = []
+    raw = record.get("rejections") or []
+    if isinstance(raw, list):
+        rejections = [text for item in raw if (text := _optional_str(item))]
+    hours = record.get("ageHours")
+    age_hours: float | None
+    if isinstance(hours, (int, float)) and not isinstance(hours, bool):
+        age_hours = round(float(hours), 1)
+    else:
+        days = record.get("age")
+        age_hours = round(float(days) * 24, 1) if isinstance(days, (int, float)) and not isinstance(days, bool) else None
+    return ReleaseInfo(
+        guid=_optional_str(record.get("guid")),
+        indexer_id=_positive_int(record.get("indexerId")),
+        title=str(record.get("title") or "Untitled release"),
+        indexer=_optional_str(record.get("indexer")),
+        quality=_release_quality(record),
+        size=human_size(record.get("size")),
+        seeders=_count_int(record.get("seeders")),
+        leechers=_count_int(record.get("leechers")),
+        age=_age_label(age_hours),
+        age_hours=age_hours,
+        approved=record.get("approved") is True,
+        rejections=rejections,
+        protocol=_optional_str(record.get("protocol")),
+    )
+
+
+def _release_list(
+    app: Literal["sonarr", "radarr"],
+    title: str,
+    rows: list[dict[str, Any]],
+    *,
+    tvdb_id: int | None = None,
+    tmdb_id: int | None = None,
+    season_number: int | None = None,
+    episode_id: int | None = None,
+) -> ReleaseList:
+    releases = [_release_info(row) for row in rows]
+    approved = [item for item in releases if item.approved]
+    rejected = [item for item in releases if not item.approved]
+    counts: dict[str, int] = {}
+    for item in releases:
+        for reason in item.rejections:
+            counts[reason] = counts.get(reason, 0) + 1
+    reasons = [
+        RejectionReason(reason=reason, count=count)
+        for reason, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:12]
+    ]
+    rejected.sort(key=lambda item: (item.seeders is None, -(item.seeders or 0)))
+    if len(approved) >= RELEASE_SAMPLE:
+        sample = approved[:RELEASE_SAMPLE]
+        truncated = len(releases) > len(sample)
+    else:
+        room = RELEASE_SAMPLE - len(approved)
+        sample = approved + rejected[:room]
+        truncated = len(releases) > len(sample)
+    if not releases:
+        message = (
+            f"No releases came back for {title}. Check get_indexer_status: interactive search "
+            "has to be enabled, and an anime indexer needs category 5070."
+        )
+    elif not approved:
+        top = reasons[0].reason if reasons else "no reason recorded"
+        message = f"All {len(rejected)} releases for {title} were rejected. Most common: {top}."
+    else:
+        message = (
+            f"{len(approved)} approved and {len(rejected)} rejected for {title}. "
+            "Nothing is downloaded until grab_release, and only after the user confirms."
+        )
+    return ReleaseList(
+        app=app,
+        title=title,
+        tvdb_id=tvdb_id,
+        tmdb_id=tmdb_id,
+        season_number=season_number,
+        episode_id=episode_id,
+        total=len(releases),
+        approved_count=len(approved),
+        rejected_count=len(rejected),
+        rejection_reasons=reasons,
+        releases=sample,
+        truncated=truncated,
+        message=message,
+    )
+
+
+def _category_ids(value: object) -> list[int]:
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, int):
+        return [value] if value >= 0 else []
+    if isinstance(value, str):
+        found: list[int] = []
+        for part in value.replace(";", ",").split(","):
+            part = part.strip()
+            if part.isdigit():
+                found.append(int(part))
+        return found
+    if isinstance(value, list):
+        found = []
+        for item in value:
+            found.extend(_category_ids(item))
+        return found
+    return []
+
+
+def _indexer_categories(fields: object) -> tuple[list[int], list[int]]:
+    general: list[int] = []
+    anime: list[int] = []
+    if isinstance(fields, list):
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            name = str(field.get("name") or "").casefold()
+            if "categor" not in name:
+                continue
+            ids = _category_ids(field.get("value"))
+            if "anime" in name:
+                anime.extend(ids)
+            else:
+                general.extend(ids)
+    return sorted(set(general) | set(anime)), sorted(set(anime))
+
+
+def _bool_flag(record: dict[str, Any], name: str) -> bool | None:
+    value = record.get(name)
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _indexer_enabled(record: dict[str, Any], fields: object) -> bool:
+    if isinstance(fields, list):
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            if str(field.get("name") or "").casefold() in {"enable", "enabled"} and isinstance(field.get("value"), bool):
+                return field["value"]
+    flags = [
+        _bool_flag(record, "enableRss"),
+        _bool_flag(record, "enableAutomaticSearch"),
+        _bool_flag(record, "enableInteractiveSearch"),
+    ]
+    known = [flag for flag in flags if flag is not None]
+    return any(known) if known else False
+
+
+def _indexer_info(record: dict[str, Any]) -> IndexerInfo:
+    fields = record.get("fields")
+    categories, anime = _indexer_categories(fields)
+    identifier = record.get("id")
+    return IndexerInfo(
+        id=identifier if isinstance(identifier, int) and not isinstance(identifier, bool) else 0,
+        name=str(record.get("name") or "Unnamed indexer"),
+        implementation=_optional_str(record.get("implementation")),
+        protocol=_optional_str(record.get("protocol")),
+        enabled=_indexer_enabled(record, fields),
+        enable_rss=_bool_flag(record, "enableRss"),
+        enable_automatic_search=_bool_flag(record, "enableAutomaticSearch"),
+        enable_interactive_search=_bool_flag(record, "enableInteractiveSearch"),
+        supports_search=_bool_flag(record, "supportsSearch"),
+        priority=record.get("priority") if isinstance(record.get("priority"), int) and not isinstance(record.get("priority"), bool) else None,
+        categories=categories,
+        anime_categories=anime,
+    )
+
+
+def _indexer_failures(payload: Any) -> list[IndexerFailure]:
+    if not isinstance(payload, list):
+        return []
+    failures: list[IndexerFailure] = []
+    for record in payload:
+        if not isinstance(record, dict):
+            continue
+        indexer_id = _positive_int(record.get("indexerId"))
+        if indexer_id is None:
+            indexer_id = _positive_int(record.get("providerId"))
+        level = record.get("escalationLevel")
+        failures.append(
+            IndexerFailure(
+                indexer_id=indexer_id,
+                disabled_till=_optional_str(record.get("disabledTill")),
+                most_recent_failure=_optional_str(record.get("mostRecentFailure")),
+                initial_failure=_optional_str(record.get("initialFailure")),
+                escalation_level=level if isinstance(level, int) and not isinstance(level, bool) else None,
+            )
+        )
+    return failures
+
+
+def _health_items(payload: Any) -> list[HealthItem]:
+    if not isinstance(payload, list):
+        return []
+    items: list[HealthItem] = []
+    for record in payload:
+        if not isinstance(record, dict):
+            continue
+        kind = _optional_str(record.get("type"))
+        if kind is not None and kind.casefold() == "ok":
+            continue
+        message = _optional_str(record.get("message"))
+        if not message:
+            continue
+        items.append(HealthItem(type=kind, source=_optional_str(record.get("source")), message=message))
+    return items
+
+
+async def _optional_get(client: ArrClient, path: str) -> tuple[Any, str | None]:
+    try:
+        return await client.get(path), None
+    except ToolError as exc:
+        return None, str(exc)
+
+
+def _history_result(app: Literal["sonarr", "radarr"], title: str, payload: Any) -> HistoryResult:
+    records, _truncated = _queue_records(payload)
+    total = None
+    if isinstance(payload, dict) and isinstance(payload.get("totalRecords"), int):
+        total = payload["totalRecords"]
+    events = [_history_event(record) for record in records]
+    if events:
+        message = f"{len(events)} recent history events for {title}."
+    else:
+        message = f"No history for {title}."
+    return HistoryResult(app=app, title=title, total_records=total if total is not None else len(events), events=events, message=message)
+
+
+def _history_event(record: dict[str, Any]) -> HistoryEvent:
+    data = record.get("data") if isinstance(record.get("data"), dict) else {}
+    reason = _optional_str(data.get("message") or data.get("reason") or data.get("status"))
+    return HistoryEvent(
+        event_type=_optional_str(record.get("eventType")) or "unknown",
+        date=_optional_str(record.get("date")),
+        title=_optional_str(record.get("sourceTitle")),
+        quality=_release_quality(record),
+        indexer=_optional_str(data.get("indexer")),
+        reason=reason,
+        download_client=_optional_str(data.get("downloadClient") or data.get("downloadClientName")),
+    )
+
+
 def build_server(settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> MCPServer:
     library = Library(settings, sonarr, radarr)
 
@@ -1265,6 +1724,73 @@ def build_server(settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> MC
         download only after the user confirms they want it removed.
         """
         return await library.remove_queue_item(app, queue_id, blocklist, search)
+
+    @mcp.tool(annotations=_READ)
+    async def list_releases(
+        kind: Annotated[Literal["movie", "series"], Field(description="series for Sonarr, movie for Radarr.")],
+        tmdb_id: Annotated[int | None, Field(gt=0, description="TMDB id, for a movie.")] = None,
+        tvdb_id: Annotated[int | None, Field(gt=0, description="TVDB id, for a series.")] = None,
+        season_number: Annotated[
+            int | None,
+            Field(ge=0, description="Sonarr season to search. Season 0 is specials. Required for a series unless episode_id is set."),
+        ] = None,
+        episode_id: Annotated[
+            int | None,
+            Field(gt=0, description="Sonarr episode id. If set, this is searched instead of season_number."),
+        ] = None,
+    ) -> ReleaseList:
+        """Search indexers and show why each release was approved or rejected.
+
+        Interactive search can take up to 60 seconds. Use this when an add grabbed nothing
+        and the queue is empty. For a series, pass season_number from search_series or
+        get_title_status, or Sonarr's episode_id. The result counts approved versus rejected
+        releases and lists the most common rejection reasons. Approved releases are not
+        downloaded; call grab_release only after the user confirms.
+        """
+        return await library.list_releases(kind, tmdb_id, tvdb_id, season_number, episode_id)
+
+    @mcp.tool(annotations=_READ)
+    async def get_indexer_status(
+        source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
+    ) -> IndexerStatusReport:
+        """Show indexer flags, categories, failure backoff, and health warnings.
+
+        Use this when a search returns nothing. enable_automatic_search must be true for an
+        add to search that indexer, and enable_interactive_search must be true for list_releases.
+        Anime needs category 5070 in categories or anime_categories. failures are the
+        /api/v3/indexerstatus rows (disabled until, last failure). health is /api/v3/health.
+        """
+        return await library.get_indexer_status(source)
+
+    @mcp.tool(annotations=_READ)
+    async def get_history(
+        kind: Annotated[Literal["movie", "series"], Field(description="series for Sonarr, movie for Radarr.")],
+        tmdb_id: Annotated[int | None, Field(gt=0, description="TMDB id, for a movie.")] = None,
+        tvdb_id: Annotated[int | None, Field(gt=0, description="TVDB id, for a series.")] = None,
+        limit: Annotated[int, Field(ge=1, le=100, description="How many recent events to return.")] = 25,
+    ) -> HistoryResult:
+        """Show recent grabs, failures, and imports for one series or movie.
+
+        Each event includes the type (grabbed, downloadFailed, downloadFolderImported, and others),
+        when it happened, the release title, quality, indexer, and the reason Sonarr or Radarr
+        recorded. Use this when the queue is empty and you need to see whether a search grabbed
+        something that then failed or was imported.
+        """
+        return await library.get_history(kind, tmdb_id, tvdb_id, limit)
+
+    @mcp.tool(annotations=_CHANGE)
+    async def grab_release(
+        app: Annotated[Literal["sonarr", "radarr"], Field(description="sonarr for a series release, radarr for a movie.")],
+        guid: Annotated[str, Field(min_length=1, max_length=500, description="guid from list_releases.")],
+        indexer_id: Annotated[int, Field(gt=0, description="indexer_id from the same list_releases result.")],
+    ) -> GrabReleaseResult:
+        """Download one release. Only call after the user explicitly confirms.
+
+        guid and indexer_id must come from a recent list_releases result. Sonarr and Radarr
+        only accept a release that is still in that search cache. If the grab says the release
+        is not cached, call list_releases again and use the new guid.
+        """
+        return await library.grab_release(app, guid, indexer_id)
 
     @mcp.tool(annotations=_READ)
     async def list_quality_profiles(

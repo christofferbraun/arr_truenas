@@ -817,3 +817,282 @@ async def test_remove_queue_item_description_requires_confirmation() -> None:
     remove = next(tool for tool in tools if tool.name == "remove_queue_item")
     assert remove.description is not None
     assert "only call after the user explicitly confirms" in remove.description.lower()
+    grab = next(tool for tool in tools if tool.name == "grab_release")
+    assert grab.description is not None
+    assert "only call after the user explicitly confirms" in grab.description.lower()
+    releases = next(tool for tool in tools if tool.name == "list_releases")
+    assert releases.description is not None
+    assert "60" in releases.description
+
+
+IN_LIBRARY = dict(SHOW, id=5)
+RELEASES = [
+    {
+        "guid": "abc",
+        "indexerId": 3,
+        "title": "Blue.Box.S01.1080p",
+        "indexer": "Nyaa",
+        "quality": {"quality": {"name": "WEBDL-1080p"}},
+        "size": 1024**3,
+        "seeders": 12,
+        "leechers": 1,
+        "ageHours": 5,
+        "approved": True,
+        "rejections": [],
+        "protocol": "torrent",
+    },
+    {
+        "guid": "def",
+        "indexerId": 3,
+        "title": "Blue.Box.S01.720p",
+        "indexer": "Nyaa",
+        "quality": {"quality": {"name": "HDTV-720p"}},
+        "size": 500_000_000,
+        "seeders": 0,
+        "leechers": 2,
+        "ageHours": 72,
+        "approved": False,
+        "rejections": ["Not enough seeders", "Quality profile does not allow HDTV-720p"],
+        "protocol": "torrent",
+    },
+    {
+        "guid": "ghi",
+        "indexerId": 4,
+        "title": "Blue.Box.S01.other",
+        "indexer": "AnimeTosho",
+        "quality": {"quality": {"name": "WEBDL-1080p"}},
+        "size": 800_000_000,
+        "seeders": 4,
+        "leechers": 0,
+        "age": 2,
+        "approved": False,
+        "rejections": ["Not enough seeders"],
+        "protocol": "torrent",
+    },
+]
+
+
+async def test_list_releases_summarizes_rejections_and_waits() -> None:
+    seen: dict[str, object] = {}
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [IN_LIBRARY],
+            ("GET", "/api/v3/release"): RELEASES,
+        },
+        {},
+    )
+    original = sonarr._client.request
+
+    async def spy(method: str, url: httpx.URL | str, **kwargs: object) -> httpx.Response:
+        seen["timeout"] = kwargs.get("timeout")
+        return await original(method, url, **kwargs)
+
+    sonarr._client.request = spy  # type: ignore[method-assign]
+    try:
+        body = await call(
+            server,
+            "list_releases",
+            {"kind": "series", "tvdb_id": 73244, "season_number": 1},
+        )
+        with pytest.raises(ToolError, match="season_number"):
+            await call(server, "list_releases", {"kind": "series", "tvdb_id": 73244})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["approved_count"] == 1
+    assert body["rejected_count"] == 2
+    assert body["rejection_reasons"][0] == {"reason": "Not enough seeders", "count": 2}
+    assert body["releases"][0]["guid"] == "abc"
+    assert body["releases"][0]["approved"] is True
+    assert body["releases"][0]["quality"] == "WEBDL-1080p"
+    assert body["releases"][0]["seeders"] == 12
+    assert body["releases"][0]["age"] == "5.0 hours"
+    by_guid = {item["guid"]: item for item in body["releases"]}
+    assert by_guid["def"]["age"] == "3.0 days"
+    assert by_guid["ghi"]["age_hours"] == 48.0
+    assert "rejected" in body["message"].lower() or "approved" in body["message"].lower()
+    release_get = next(request for request in sonarr_rec.requests if request.url.path == "/api/v3/release")
+    assert release_get.url.params["seriesId"] == "5"
+    assert release_get.url.params["seasonNumber"] == "1"
+    timeout = seen["timeout"]
+    assert timeout is not None
+    assert timeout.read >= 60  # type: ignore[attr-defined]
+
+
+async def test_list_movie_releases_uses_movie_id() -> None:
+    server, _s, radarr_rec, sonarr, radarr = stack(
+        {},
+        {
+            ("GET", "/api/v3/movie/lookup"): [dict(MATRIX, id=9)],
+            ("GET", "/api/v3/release"): [
+                {
+                    "guid": "movie-guid",
+                    "indexerId": 2,
+                    "title": "The.Matrix.1999.1080p",
+                    "indexer": "1337x",
+                    "quality": {"quality": {"name": "Bluray-1080p"}},
+                    "size": 1024**3,
+                    "approved": False,
+                    "rejections": ["Not a preferred word"],
+                    "protocol": "torrent",
+                    "ageHours": 10,
+                }
+            ],
+        },
+    )
+    try:
+        body = await call(server, "list_releases", {"kind": "movie", "tmdb_id": 603})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["approved_count"] == 0
+    assert body["rejected_count"] == 1
+    assert body["rejection_reasons"][0]["reason"] == "Not a preferred word"
+    assert radarr_rec.requests[-1].url.params["movieId"] == "9"
+
+
+async def test_indexer_status_includes_anime_category_failures_and_health() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/indexer"): [
+                {
+                    "id": 3,
+                    "name": "Nyaa",
+                    "implementation": "Nyaa",
+                    "protocol": "torrent",
+                    "enableRss": True,
+                    "enableAutomaticSearch": False,
+                    "enableInteractiveSearch": True,
+                    "supportsSearch": True,
+                    "priority": 25,
+                    "fields": [
+                        {"name": "categories", "value": [2000, 5070]},
+                        {"name": "animeCategories", "value": [5070]},
+                        {"name": "enable", "value": True},
+                    ],
+                }
+            ],
+            ("GET", "/api/v3/indexerstatus"): [
+                {
+                    "indexerId": 3,
+                    "disabledTill": "2026-12-16T12:00:00Z",
+                    "mostRecentFailure": "2026-12-16T11:00:00Z",
+                    "initialFailure": "2026-12-16T10:00:00Z",
+                    "escalationLevel": 2,
+                }
+            ],
+            ("GET", "/api/v3/health"): [
+                {
+                    "source": "IndexerLongTermStatusCheck",
+                    "type": "warning",
+                    "message": "Indexers unavailable due to failures: Nyaa",
+                },
+                {"source": "OkCheck", "type": "ok", "message": "All good"},
+            ],
+        },
+        {
+            ("GET", "/api/v3/indexer"): [],
+            ("GET", "/api/v3/indexerstatus"): [],
+            ("GET", "/api/v3/health"): [],
+        },
+    )
+    try:
+        body = await call(server, "get_indexer_status", {})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    nyaa = body["sonarr"][0]
+    assert nyaa["enable_automatic_search"] is False
+    assert nyaa["enable_interactive_search"] is True
+    assert nyaa["enable_rss"] is True
+    assert nyaa["enabled"] is True
+    assert 5070 in nyaa["categories"]
+    assert nyaa["anime_categories"] == [5070]
+    assert body["sonarr_failures"][0]["indexer_id"] == 3
+    assert body["sonarr_failures"][0]["disabled_till"] == "2026-12-16T12:00:00Z"
+    assert len(body["sonarr_health"]) == 1
+    assert body["sonarr_health"][0]["type"] == "warning"
+    assert body["errors"] == []
+
+
+async def test_indexer_status_keeps_indexers_when_status_endpoint_is_missing() -> None:
+    server, _s, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/indexer"): [{"id": 1, "name": "Nyaa", "enableRss": True, "protocol": "torrent"}],
+            ("GET", "/api/v3/health"): [],
+        },
+        {},
+    )
+    try:
+        body = await call(server, "get_indexer_status", {"source": "sonarr"})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["sonarr"][0]["name"] == "Nyaa"
+    assert body["sonarr"][0]["enabled"] is True
+    assert any("indexerstatus" in error for error in body["errors"])
+
+
+async def test_history_includes_grabs_and_failures() -> None:
+    server, sonarr_rec, _r, sonarr, radarr = stack(
+        {
+            ("GET", "/api/v3/series/lookup"): [IN_LIBRARY],
+            ("GET", "/api/v3/history"): {
+                "totalRecords": 2,
+                "records": [
+                    {
+                        "eventType": "grabbed",
+                        "date": "2026-12-16T01:00:00Z",
+                        "sourceTitle": "Blue.Box.S01E01",
+                        "quality": {"quality": {"name": "WEBDL-1080p"}},
+                        "data": {"indexer": "Nyaa", "downloadClient": "qBittorrent"},
+                    },
+                    {
+                        "eventType": "downloadFailed",
+                        "date": "2026-12-16T02:00:00Z",
+                        "sourceTitle": "Blue.Box.S01E01",
+                        "quality": {"quality": {"name": "WEBDL-1080p"}},
+                        "data": {"indexer": "Nyaa", "message": "Aborted by user"},
+                    },
+                ],
+            },
+        },
+        {},
+    )
+    try:
+        body = await call(server, "get_history", {"kind": "series", "tvdb_id": 73244})
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["total_records"] == 2
+    assert body["events"][0]["event_type"] == "grabbed"
+    assert body["events"][0]["indexer"] == "Nyaa"
+    assert body["events"][0]["download_client"] == "qBittorrent"
+    assert body["events"][1]["event_type"] == "downloadFailed"
+    assert body["events"][1]["reason"] == "Aborted by user"
+    assert sonarr_rec.requests[-1].url.params["seriesIds"] == "5"
+
+
+async def test_grab_release_posts_guid_and_indexer() -> None:
+    posted: list[dict] = []
+
+    def capture(request: httpx.Request) -> dict:
+        posted.append(json.loads(request.content))
+        return {"title": "Blue.Box.S01.1080p", "guid": "abc"}
+
+    server, _s, _r, sonarr, radarr = stack(
+        {("POST", "/api/v3/release"): capture},
+        {},
+    )
+    try:
+        body = await call(
+            server,
+            "grab_release",
+            {"app": "sonarr", "guid": "abc", "indexer_id": 3},
+        )
+    finally:
+        await sonarr.aclose()
+        await radarr.aclose()
+    assert body["grabbed"] is True
+    assert body["title"] == "Blue.Box.S01.1080p"
+    assert posted == [{"guid": "abc", "indexerId": 3}]

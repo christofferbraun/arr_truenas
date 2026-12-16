@@ -96,8 +96,8 @@ class ArrClient:
         self._closed = True
         await self._client.aclose()
 
-    async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        return await self._request("GET", path, params=params)
+    async def get(self, path: str, params: dict[str, Any] | None = None, *, timeout: float | None = None) -> Any:
+        return await self._request("GET", path, params=params, timeout=timeout)
 
     async def post(self, path: str, payload: dict[str, Any]) -> Any:
         return await self._request("POST", path, json=payload)
@@ -115,7 +115,9 @@ class ArrClient:
         *,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:
+        request_timeout = httpx.Timeout(timeout, connect=10.0) if timeout is not None else httpx.USE_CLIENT_DEFAULT
         try:
             response = await self._client.request(
                 method,
@@ -123,6 +125,7 @@ class ArrClient:
                 params=params,
                 json=json,
                 headers={"X-Api-Key": self._api_key},
+                timeout=request_timeout,
             )
         except httpx.TimeoutException as exc:
             raise ToolError(f"{self.name} timed out ({self.base_url})") from exc
