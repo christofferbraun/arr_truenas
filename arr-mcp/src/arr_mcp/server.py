@@ -1,0 +1,942 @@
+"""Sonarr and Radarr tools exposed over MCP."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import ToolAnnotations
+from pydantic import Field
+from typing_extensions import Annotated
+
+from arr_mcp import __version__
+from arr_mcp.arr import ArrClient, clip, human_size, in_library, year_of
+from arr_mcp.auth import BearerOrPathTokenMiddleware
+from arr_mcp.config import Settings
+from arr_mcp.models import (
+    AddMovieResult,
+    AddSeriesResult,
+    CalendarEntry,
+    CalendarResult,
+    MovieMatch,
+    MovieSearch,
+    QualityProfileInfo,
+    QualityProfileList,
+    QueueItem,
+    QueueSnapshot,
+    RootFolderInfo,
+    RootFolderList,
+    SeriesMatch,
+    SeriesSearch,
+    TitleCandidate,
+    TitleStatus,
+)
+
+INSTRUCTIONS = """\
+Tools for Chris's Sonarr (TV) and Radarr (movies) library.
+
+Search before adding anything. Movies are identified by TMDB id from search_movies.
+Series are identified by TVDB id from search_series. Do not guess ids.
+
+TV shows use the /tv root folder and series type standard. Anime uses the /anime root
+folder and series type anime: pass anime=true to add_series (or series_type=anime).
+Adding monitors the title and starts an indexer search unless search is set false.
+Monitor "all" grabs every episode; "future" grabs episodes that have not aired yet.
+
+If a title is already in the library, say so instead of adding it again.
+Use get_title_status for one title, get_queue for active downloads, and get_calendar
+for upcoming episodes and movie releases.
+"""
+
+_READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+_ADD = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+)
+
+Source = Literal["sonarr", "radarr", "both"]
+SeriesTypeName = Literal["standard", "daily", "anime"]
+MonitorMode = Literal["all", "future"]
+Availability = Literal["announced", "inCinemas", "released"]
+
+
+def _profiles_from(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ToolError("Quality profile response was not a list")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def pick_profile(profiles: list[dict[str, Any]], requested: str | None, configured: str | None) -> dict[str, Any]:
+    if not profiles:
+        raise ToolError("No quality profiles are configured")
+    choice = (requested or configured or "").strip()
+    if not choice:
+        return min(profiles, key=lambda profile: int(profile.get("id") or 0))
+    if choice.isdigit():
+        for profile in profiles:
+            if profile.get("id") == int(choice):
+                return profile
+    folded = choice.casefold()
+    for profile in profiles:
+        if str(profile.get("name", "")).casefold() == folded:
+            return profile
+    available = ", ".join(f"{profile.get('id')} ({profile.get('name')})" for profile in profiles)
+    raise ToolError(f"No quality profile matching {choice!r}. Available: {available}")
+
+
+def pick_root(folders: list[dict[str, Any]], path: str) -> dict[str, Any]:
+    wanted = path.rstrip("/")
+    for folder in folders:
+        if str(folder.get("path", "")).rstrip("/") == wanted:
+            if folder.get("accessible") is False:
+                raise ToolError(f"Root folder {folder.get('path')} exists but is not accessible")
+            return folder
+    available = ", ".join(str(folder.get("path")) for folder in folders) or "(none)"
+    raise ToolError(f"Root folder {path} is not configured. Available: {available}. Use list_root_folders.")
+
+
+def _folders_from(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ToolError("Root folder response was not a list")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _queue_records(payload: Any) -> tuple[list[dict[str, Any]], bool]:
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)], False
+    if not isinstance(payload, dict):
+        raise ToolError("Queue response was not a list or page")
+    records = [item for item in payload.get("records") or [] if isinstance(item, dict)]
+    total = payload.get("totalRecords", len(records))
+    truncated = isinstance(total, int) and total > len(records)
+    return records, truncated
+
+
+def _progress(record: dict[str, Any]) -> float | None:
+    size = record.get("size")
+    left = record.get("sizeleft")
+    if not isinstance(size, (int, float)) or isinstance(size, bool) or size <= 0:
+        return None
+    if not isinstance(left, (int, float)) or isinstance(left, bool):
+        return None
+    percent = (size - left) / size * 100
+    return round(max(0.0, min(100.0, percent)), 1)
+
+
+def _queue_error(record: dict[str, Any]) -> str | None:
+    message = str(record.get("errorMessage") or "").strip()
+    if message:
+        return clip(message, 300)
+    status_messages = record.get("statusMessages") or []
+    if not status_messages or not isinstance(status_messages[0], dict):
+        return None
+    first = status_messages[0]
+    title = str(first.get("title") or "").strip()
+    details = first.get("messages") or []
+    detail = str(details[0]).strip() if details else ""
+    text = ": ".join(part for part in (title, detail) if part)
+    return clip(text, 300) or None
+
+
+def _queue_title(app: str, record: dict[str, Any]) -> str:
+    if app == "sonarr":
+        series = record.get("series") or {}
+        episode = record.get("episode") or {}
+        show = series.get("title") or record.get("title") or "Unknown series"
+        season = episode.get("seasonNumber")
+        number = episode.get("episodeNumber")
+        episode_title = str(episode.get("title") or "").strip()
+        if isinstance(season, int) and isinstance(number, int):
+            label = f"{show} S{season:02d}E{number:02d}"
+            return f"{label} {episode_title}".strip() if episode_title else label
+        return str(record.get("title") or show)
+    movie = record.get("movie") or {}
+    title = str(movie.get("title") or record.get("title") or "Unknown movie")
+    year = year_of(movie.get("year"))
+    return f"{title} ({year})" if year else title
+
+
+def _queue_item(app: Literal["sonarr", "radarr"], record: dict[str, Any]) -> QueueItem:
+    return QueueItem(
+        app=app,
+        title=_queue_title(app, record),
+        status=_optional_str(record.get("status")),
+        tracked_download_status=_optional_str(record.get("trackedDownloadStatus")),
+        tracked_download_state=_optional_str(record.get("trackedDownloadState")),
+        progress_percent=_progress(record),
+        size=human_size(record.get("size")),
+        size_left=human_size(record.get("sizeleft")),
+        time_left=_optional_str(record.get("timeleft")),
+        indexer=_optional_str(record.get("indexer")),
+        protocol=_optional_str(record.get("protocol")),
+        error=_queue_error(record),
+    )
+
+
+def _optional_str(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _quality_name(record: dict[str, Any]) -> str | None:
+    movie_file = record.get("movieFile")
+    if not isinstance(movie_file, dict):
+        return None
+    quality = movie_file.get("quality")
+    if isinstance(quality, dict):
+        inner = quality.get("quality")
+        if isinstance(inner, dict) and inner.get("name"):
+            return str(inner["name"])
+    return None
+
+
+def _already_added(exc: ToolError) -> bool:
+    text = str(exc).lower()
+    return "already" in text and ("added" in text or "exists" in text or "library" in text)
+
+
+class Library:
+    def __init__(self, settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> None:
+        self.settings = settings
+        self.sonarr = sonarr
+        self.radarr = radarr
+
+    def clients(self, source: Source) -> list[tuple[Literal["sonarr", "radarr"], ArrClient]]:
+        selected: list[tuple[Literal["sonarr", "radarr"], ArrClient]] = []
+        if source in {"sonarr", "both"}:
+            selected.append(("sonarr", self.sonarr))
+        if source in {"radarr", "both"}:
+            selected.append(("radarr", self.radarr))
+        return selected
+
+    async def search_movies(self, query: str) -> MovieSearch:
+        payload = await self.radarr.get("/api/v3/movie/lookup", {"term": query})
+        results: list[MovieMatch] = []
+        for item in _as_dicts(payload)[:8]:
+            tmdb_id = item.get("tmdbId")
+            if not isinstance(tmdb_id, int):
+                continue
+            results.append(
+                MovieMatch(
+                    title=str(item.get("title") or "Untitled"),
+                    year=year_of(item.get("year")),
+                    tmdb_id=tmdb_id,
+                    overview=clip(item.get("overview")),
+                    in_library=in_library(item),
+                    status=_optional_str(item.get("status")),
+                )
+            )
+        return MovieSearch(query=query, results=results)
+
+    async def search_series(self, query: str) -> SeriesSearch:
+        payload = await self.sonarr.get("/api/v3/series/lookup", {"term": query})
+        results: list[SeriesMatch] = []
+        for item in _as_dicts(payload)[:8]:
+            tvdb_id = item.get("tvdbId")
+            if not isinstance(tvdb_id, int):
+                continue
+            results.append(
+                SeriesMatch(
+                    title=str(item.get("title") or "Untitled"),
+                    year=year_of(item.get("year")),
+                    tvdb_id=tvdb_id,
+                    overview=clip(item.get("overview")),
+                    in_library=in_library(item),
+                    series_type=_optional_str(item.get("seriesType")),
+                    status=_optional_str(item.get("status")),
+                    network=_optional_str(item.get("network")),
+                )
+            )
+        return SeriesSearch(query=query, results=results)
+
+    async def add_movie(
+        self,
+        tmdb_id: int,
+        quality_profile: str | None,
+        root_folder: str | None,
+        search: bool,
+        minimum_availability: Availability,
+    ) -> AddMovieResult:
+        movie = await self._lookup_movie(tmdb_id)
+        profile = await self._profile(self.radarr, quality_profile, self.settings.radarr_quality_profile)
+        root = await self._root(self.radarr, root_folder or self.settings.radarr_root)
+        title = str(movie.get("title") or "Untitled")
+        year = year_of(movie.get("year"))
+        profile_name = str(profile.get("name") or profile.get("id"))
+        root_path = str(root["path"])
+        if in_library(movie):
+            return AddMovieResult(
+                added=False,
+                already_in_library=True,
+                title=title,
+                year=year,
+                tmdb_id=tmdb_id,
+                quality_profile=profile_name,
+                root_folder=root_path,
+                search_started=False,
+                message=f"{_titled(title, year)} is already in Radarr.",
+            )
+        payload = dict(movie)
+        payload.pop("id", None)
+        payload["qualityProfileId"] = profile["id"]
+        payload["rootFolderPath"] = root_path
+        payload["monitored"] = True
+        payload["minimumAvailability"] = minimum_availability
+        payload["addOptions"] = {"searchForMovie": search, "monitor": "movieOnly"}
+        try:
+            await self.radarr.post("/api/v3/movie", payload)
+        except ToolError as exc:
+            if not _already_added(exc):
+                raise
+            return AddMovieResult(
+                added=False,
+                already_in_library=True,
+                title=title,
+                year=year,
+                tmdb_id=tmdb_id,
+                quality_profile=profile_name,
+                root_folder=root_path,
+                search_started=False,
+                message=f"{_titled(title, year)} is already in Radarr.",
+            )
+        search_note = "and started an indexer search" if search else "without searching"
+        return AddMovieResult(
+            added=True,
+            already_in_library=False,
+            title=title,
+            year=year,
+            tmdb_id=tmdb_id,
+            quality_profile=profile_name,
+            root_folder=root_path,
+            search_started=search,
+            message=(
+                f"Added {_titled(title, year)} to Radarr in {root_path} "
+                f"with profile {profile_name} {search_note}."
+            ),
+        )
+
+    async def add_series(
+        self,
+        tvdb_id: int,
+        quality_profile: str | None,
+        root_folder: str | None,
+        anime: bool,
+        series_type: SeriesTypeName | None,
+        monitor: MonitorMode,
+        search: bool,
+    ) -> AddSeriesResult:
+        resolved_type = _series_type(anime, series_type)
+        series = await self._lookup_series(tvdb_id)
+        profile = await self._profile(self.sonarr, quality_profile, self.settings.sonarr_quality_profile)
+        default_root = self.settings.sonarr_anime_root if resolved_type == "anime" else self.settings.sonarr_root
+        root = await self._root(self.sonarr, root_folder or default_root)
+        title = str(series.get("title") or "Untitled")
+        year = year_of(series.get("year"))
+        profile_name = str(profile.get("name") or profile.get("id"))
+        root_path = str(root["path"])
+        if in_library(series):
+            return AddSeriesResult(
+                added=False,
+                already_in_library=True,
+                title=title,
+                year=year,
+                tvdb_id=tvdb_id,
+                series_type=resolved_type,
+                monitor=monitor,
+                quality_profile=profile_name,
+                root_folder=root_path,
+                search_started=False,
+                message=f"{_titled(title, year)} is already in Sonarr.",
+            )
+        payload = dict(series)
+        payload.pop("id", None)
+        payload["qualityProfileId"] = profile["id"]
+        payload["rootFolderPath"] = root_path
+        payload["monitored"] = True
+        payload["seasonFolder"] = True
+        payload["seriesType"] = resolved_type
+        payload["addOptions"] = {"searchForMissingEpisodes": search, "monitor": monitor}
+        try:
+            await self.sonarr.post("/api/v3/series", payload)
+        except ToolError as exc:
+            if not _already_added(exc):
+                raise
+            return AddSeriesResult(
+                added=False,
+                already_in_library=True,
+                title=title,
+                year=year,
+                tvdb_id=tvdb_id,
+                series_type=resolved_type,
+                monitor=monitor,
+                quality_profile=profile_name,
+                root_folder=root_path,
+                search_started=False,
+                message=f"{_titled(title, year)} is already in Sonarr.",
+            )
+        search_note = "and started an indexer search" if search else "without searching"
+        kind = "anime" if resolved_type == "anime" else "series"
+        return AddSeriesResult(
+            added=True,
+            already_in_library=False,
+            title=title,
+            year=year,
+            tvdb_id=tvdb_id,
+            series_type=resolved_type,
+            monitor=monitor,
+            quality_profile=profile_name,
+            root_folder=root_path,
+            search_started=search,
+            message=(
+                f"Added {kind} {_titled(title, year)} to Sonarr in {root_path} "
+                f"({resolved_type}, monitor {monitor}) with profile {profile_name} {search_note}."
+            ),
+        )
+
+    async def list_quality_profiles(self, source: Source) -> QualityProfileList:
+        result = QualityProfileList()
+        for name, client in self.clients(source):
+            try:
+                payload = await client.get("/api/v3/qualityprofile")
+                profiles = [
+                    QualityProfileInfo(id=int(item["id"]), name=str(item.get("name") or item["id"]))
+                    for item in _profiles_from(payload)
+                    if isinstance(item.get("id"), int)
+                ]
+            except ToolError as exc:
+                result.errors.append(str(exc))
+                continue
+            setattr(result, name, profiles)
+        return result
+
+    async def list_root_folders(self, source: Source) -> RootFolderList:
+        result = RootFolderList()
+        for name, client in self.clients(source):
+            try:
+                payload = await client.get("/api/v3/rootfolder")
+                folders = [
+                    RootFolderInfo(
+                        path=str(item.get("path") or ""),
+                        accessible=item.get("accessible", True) is not False,
+                        free_space=human_size(item.get("freeSpace")),
+                        free_space_bytes=item.get("freeSpace") if isinstance(item.get("freeSpace"), int) else None,
+                    )
+                    for item in _folders_from(payload)
+                ]
+            except ToolError as exc:
+                result.errors.append(str(exc))
+                continue
+            setattr(result, name, folders)
+        return result
+
+    async def get_queue(self, source: Source) -> QueueSnapshot:
+        items: list[QueueItem] = []
+        errors: list[str] = []
+        truncated = False
+        for name, client in self.clients(source):
+            params = {"page": 1, "pageSize": 100}
+            if name == "sonarr":
+                params["includeUnknownSeriesItems"] = "true"
+            else:
+                params["includeUnknownMovieItems"] = "true"
+            try:
+                payload = await client.get("/api/v3/queue", params)
+                records, more = _queue_records(payload)
+            except ToolError as exc:
+                errors.append(str(exc))
+                continue
+            truncated = truncated or more
+            items.extend(_queue_item(name, record) for record in records)
+        return QueueSnapshot(items=items, truncated=truncated, errors=errors)
+
+    async def get_calendar(self, days: int, source: Source) -> CalendarResult:
+        start = datetime.now(timezone.utc).date()
+        end = start + timedelta(days=days)
+        params = {"start": start.isoformat(), "end": end.isoformat(), "unmonitored": "false"}
+        entries: list[CalendarEntry] = []
+        errors: list[str] = []
+        for name, client in self.clients(source):
+            try:
+                payload = await client.get("/api/v3/calendar", params)
+            except ToolError as exc:
+                errors.append(str(exc))
+                continue
+            for item in _as_dicts(payload):
+                if name == "sonarr":
+                    entries.append(_series_calendar_entry(item))
+                else:
+                    entries.append(_movie_calendar_entry(item))
+        entries.sort(key=lambda entry: entry.when or "")
+        return CalendarResult(start=start.isoformat(), end=end.isoformat(), entries=entries, errors=errors)
+
+    async def get_title_status(
+        self,
+        kind: Literal["movie", "series"],
+        tmdb_id: int | None,
+        tvdb_id: int | None,
+        title: str | None,
+    ) -> TitleStatus:
+        if kind == "movie":
+            if tvdb_id is not None:
+                raise ToolError("Movies are looked up by tmdb_id or title, not tvdb_id.")
+            if tmdb_id is None and not title:
+                raise ToolError("Pass tmdb_id from search_movies, or a title.")
+            return await self._movie_status(tmdb_id, title)
+        if tmdb_id is not None:
+            raise ToolError("Series are looked up by tvdb_id or title, not tmdb_id.")
+        if tvdb_id is None and not title:
+            raise ToolError("Pass tvdb_id from search_series, or a title.")
+        return await self._series_status(tvdb_id, title)
+
+    async def _movie_status(self, tmdb_id: int | None, title: str | None) -> TitleStatus:
+        if tmdb_id is not None:
+            movie = await self._lookup_movie(tmdb_id)
+            return await self._movie_record_status(movie)
+        payload = await self.radarr.get("/api/v3/movie/lookup", {"term": title})
+        hits = [item for item in _as_dicts(payload) if isinstance(item.get("tmdbId"), int)][:8]
+        if not hits:
+            return TitleStatus(kind="movie", in_library=False, message=f"No movie matched {title!r}.")
+        if len(hits) > 1:
+            return TitleStatus(
+                kind="movie",
+                ambiguous=True,
+                candidates=[_candidate_movie(item) for item in hits],
+                message="More than one movie matched. Call get_title_status again with the tmdb_id you want.",
+            )
+        return await self._movie_record_status(hits[0])
+
+    async def _series_status(self, tvdb_id: int | None, title: str | None) -> TitleStatus:
+        if tvdb_id is not None:
+            series = await self._lookup_series(tvdb_id)
+            return await self._series_record_status(series)
+        payload = await self.sonarr.get("/api/v3/series/lookup", {"term": title})
+        hits = [item for item in _as_dicts(payload) if isinstance(item.get("tvdbId"), int)][:8]
+        if not hits:
+            return TitleStatus(kind="series", in_library=False, message=f"No series matched {title!r}.")
+        if len(hits) > 1:
+            return TitleStatus(
+                kind="series",
+                ambiguous=True,
+                candidates=[_candidate_series(item) for item in hits],
+                message="More than one series matched. Call get_title_status again with the tvdb_id you want.",
+            )
+        return await self._series_record_status(hits[0])
+
+    async def _movie_record_status(self, movie: dict[str, Any]) -> TitleStatus:
+        record = movie
+        if in_library(movie):
+            record = await self.radarr.get(f"/api/v3/movie/{movie['id']}")
+            if not isinstance(record, dict):
+                record = movie
+        queue = await self._matching_queue("radarr", "movieId", record.get("id") if in_library(record) else None)
+        present = in_library(record)
+        title = str(record.get("title") or "Untitled")
+        year = year_of(record.get("year"))
+        size = None
+        movie_file = record.get("movieFile")
+        if isinstance(movie_file, dict):
+            size = human_size(movie_file.get("size"))
+        has_file = bool(record.get("hasFile")) if present else None
+        if present and has_file:
+            message = f"{_titled(title, year)} is in Radarr and has a file."
+        elif present:
+            message = f"{_titled(title, year)} is in Radarr and does not have a file yet."
+        else:
+            message = f"{_titled(title, year)} is not in Radarr. search_movies then add_movie can request it."
+        return TitleStatus(
+            kind="movie",
+            in_library=present,
+            title=title,
+            year=year,
+            tmdb_id=record.get("tmdbId") if isinstance(record.get("tmdbId"), int) else None,
+            overview=clip(record.get("overview")),
+            monitored=record.get("monitored") if present else None,
+            status=_optional_str(record.get("status")),
+            has_file=has_file,
+            quality=_quality_name(record),
+            path=_optional_str(record.get("path")) if present else None,
+            root_folder=_optional_str(record.get("rootFolderPath")) if present else None,
+            size=size,
+            queue=queue,
+            message=message,
+        )
+
+    async def _series_record_status(self, series: dict[str, Any]) -> TitleStatus:
+        record = series
+        if in_library(series):
+            fetched = await self.sonarr.get(f"/api/v3/series/{series['id']}")
+            if isinstance(fetched, dict):
+                record = fetched
+        queue = await self._matching_queue("sonarr", "seriesId", record.get("id") if in_library(record) else None)
+        present = in_library(record)
+        title = str(record.get("title") or "Untitled")
+        year = year_of(record.get("year"))
+        stats = record.get("statistics") if isinstance(record.get("statistics"), dict) else {}
+        file_count = _int_or_none(stats.get("episodeFileCount"))
+        episode_count = _int_or_none(stats.get("episodeCount"))
+        total_count = _int_or_none(stats.get("totalEpisodeCount"))
+        percent = stats.get("percentOfEpisodes")
+        percent_value = float(percent) if isinstance(percent, (int, float)) and not isinstance(percent, bool) else None
+        has_file = file_count > 0 if file_count is not None and present else None
+        if present:
+            got = file_count if file_count is not None else 0
+            expected = episode_count if episode_count is not None else 0
+            message = f"{_titled(title, year)} is in Sonarr with {got} of {expected} monitored episodes downloaded."
+        else:
+            message = f"{_titled(title, year)} is not in Sonarr. search_series then add_series can request it."
+        return TitleStatus(
+            kind="series",
+            in_library=present,
+            title=title,
+            year=year,
+            tvdb_id=record.get("tvdbId") if isinstance(record.get("tvdbId"), int) else None,
+            overview=clip(record.get("overview")),
+            monitored=record.get("monitored") if present else None,
+            status=_optional_str(record.get("status")),
+            series_type=_optional_str(record.get("seriesType")),
+            has_file=has_file,
+            path=_optional_str(record.get("path")) if present else None,
+            root_folder=_optional_str(record.get("rootFolderPath")) if present else None,
+            size=human_size(stats.get("sizeOnDisk")) if present else None,
+            episode_file_count=file_count if present else None,
+            episode_count=episode_count if present else None,
+            total_episode_count=total_count if present else None,
+            percent_of_episodes=percent_value if present else None,
+            queue=queue,
+            message=message,
+        )
+
+    async def _matching_queue(
+        self,
+        app: Literal["sonarr", "radarr"],
+        id_field: str,
+        library_id: object,
+    ) -> list[QueueItem]:
+        if not isinstance(library_id, int) or library_id <= 0:
+            return []
+        client = self.sonarr if app == "sonarr" else self.radarr
+        params: dict[str, Any] = {"page": 1, "pageSize": 100}
+        if app == "sonarr":
+            params["includeUnknownSeriesItems"] = "true"
+        else:
+            params["includeUnknownMovieItems"] = "true"
+        try:
+            payload = await client.get("/api/v3/queue", params)
+            records, _truncated = _queue_records(payload)
+        except ToolError:
+            return []
+        return [_queue_item(app, record) for record in records if record.get(id_field) == library_id]
+
+    async def _lookup_movie(self, tmdb_id: int) -> dict[str, Any]:
+        payload = await self.radarr.get("/api/v3/movie/lookup", {"term": f"tmdb:{tmdb_id}"})
+        for item in _as_dicts(payload):
+            if item.get("tmdbId") == tmdb_id:
+                return item
+        raise ToolError(f"Radarr could not find a movie with TMDB id {tmdb_id}. Use search_movies first.")
+
+    async def _lookup_series(self, tvdb_id: int) -> dict[str, Any]:
+        payload = await self.sonarr.get("/api/v3/series/lookup", {"term": f"tvdb:{tvdb_id}"})
+        for item in _as_dicts(payload):
+            if item.get("tvdbId") == tvdb_id:
+                return item
+        raise ToolError(f"Sonarr could not find a series with TVDB id {tvdb_id}. Use search_series first.")
+
+    async def _profile(self, client: ArrClient, requested: str | None, configured: str | None) -> dict[str, Any]:
+        payload = await client.get("/api/v3/qualityprofile")
+        return pick_profile(_profiles_from(payload), requested, configured)
+
+    async def _root(self, client: ArrClient, path: str) -> dict[str, Any]:
+        payload = await client.get("/api/v3/rootfolder")
+        return pick_root(_folders_from(payload), path)
+
+
+def _as_dicts(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ToolError("Lookup response was not a list")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _series_type(anime: bool, series_type: SeriesTypeName | None) -> SeriesTypeName:
+    if series_type is None:
+        return "anime" if anime else "standard"
+    if anime and series_type != "anime":
+        raise ToolError("anime=true conflicts with series_type. Set anime=true or series_type, not both.")
+    return series_type
+
+
+def _titled(title: str, year: int | None) -> str:
+    return f"{title} ({year})" if year else title
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _candidate_movie(item: dict[str, Any]) -> TitleCandidate:
+    return TitleCandidate(
+        title=str(item.get("title") or "Untitled"),
+        year=year_of(item.get("year")),
+        tmdb_id=item.get("tmdbId") if isinstance(item.get("tmdbId"), int) else None,
+        in_library=in_library(item),
+    )
+
+
+def _candidate_series(item: dict[str, Any]) -> TitleCandidate:
+    return TitleCandidate(
+        title=str(item.get("title") or "Untitled"),
+        year=year_of(item.get("year")),
+        tvdb_id=item.get("tvdbId") if isinstance(item.get("tvdbId"), int) else None,
+        in_library=in_library(item),
+    )
+
+
+def _series_calendar_entry(item: dict[str, Any]) -> CalendarEntry:
+    series = item.get("series") if isinstance(item.get("series"), dict) else {}
+    show = str(series.get("title") or "Unknown series")
+    season = item.get("seasonNumber")
+    number = item.get("episodeNumber")
+    episode_title = str(item.get("title") or "").strip()
+    if isinstance(season, int) and isinstance(number, int):
+        detail = f"S{season:02d}E{number:02d}"
+        if episode_title:
+            detail = f"{detail} {episode_title}"
+    else:
+        detail = episode_title or None
+    when = _optional_str(item.get("airDateUtc") or item.get("airDate"))
+    return CalendarEntry(
+        app="sonarr",
+        title=show,
+        detail=detail,
+        when=when,
+        has_file=item.get("hasFile") if isinstance(item.get("hasFile"), bool) else None,
+        monitored=item.get("monitored") if isinstance(item.get("monitored"), bool) else None,
+        tvdb_id=series.get("tvdbId") if isinstance(series.get("tvdbId"), int) else None,
+    )
+
+
+def _movie_calendar_entry(item: dict[str, Any]) -> CalendarEntry:
+    when = None
+    detail = None
+    for key, label in (
+        ("digitalRelease", "digital release"),
+        ("inCinemas", "in cinemas"),
+        ("physicalRelease", "physical release"),
+    ):
+        if item.get(key):
+            when = str(item[key])
+            detail = label
+            break
+    title = str(item.get("title") or "Untitled")
+    year = year_of(item.get("year"))
+    return CalendarEntry(
+        app="radarr",
+        title=_titled(title, year),
+        detail=detail,
+        when=when,
+        has_file=item.get("hasFile") if isinstance(item.get("hasFile"), bool) else None,
+        monitored=item.get("monitored") if isinstance(item.get("monitored"), bool) else None,
+        tmdb_id=item.get("tmdbId") if isinstance(item.get("tmdbId"), int) else None,
+    )
+
+
+def build_server(settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> MCPServer:
+    library = Library(settings, sonarr, radarr)
+
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer):
+        try:
+            yield None
+        finally:
+            await sonarr.aclose()
+            await radarr.aclose()
+
+    mcp = MCPServer(
+        "arr-mcp",
+        instructions=INSTRUCTIONS,
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    @mcp.tool(annotations=_READ)
+    async def search_movies(
+        query: Annotated[str, Field(min_length=1, max_length=200, description="Movie title or partial title.")],
+    ) -> MovieSearch:
+        """Search Radarr for movies by title.
+
+        Returns year, TMDB id, a short overview, and whether each match is already in the library.
+        Call this before add_movie and pass the tmdb_id of the match the user wants. Do not invent ids.
+        """
+        return await library.search_movies(query)
+
+    @mcp.tool(annotations=_READ)
+    async def search_series(
+        query: Annotated[str, Field(min_length=1, max_length=200, description="Series title or partial title.")],
+    ) -> SeriesSearch:
+        """Search Sonarr for TV series by title.
+
+        Returns year, TVDB id, series type, a short overview, and whether each match is already in the library.
+        Call this before add_series and pass the tvdb_id of the match the user wants.
+        If series_type is anime, or the user asked for anime, pass anime=true when adding so it uses /anime.
+        """
+        return await library.search_series(query)
+
+    @mcp.tool(annotations=_ADD)
+    async def add_movie(
+        tmdb_id: Annotated[int, Field(gt=0, description="TMDB id from search_movies.")],
+        quality_profile: Annotated[
+            str | None,
+            Field(description="Quality profile name or id. Omit to use the configured profile, or the lowest id."),
+        ] = None,
+        root_folder: Annotated[
+            str | None,
+            Field(description="Radarr root folder. Omit to use /movies."),
+        ] = None,
+        search: Annotated[bool, Field(description="Search indexers immediately after adding.")] = True,
+        minimum_availability: Annotated[
+            Availability,
+            Field(description="When Radarr may grab the movie. released is the usual choice."),
+        ] = "released",
+    ) -> AddMovieResult:
+        """Add a movie to Radarr and search for a release.
+
+        Use the tmdb_id from search_movies. If it is already in the library, nothing is added.
+        Defaults: configured quality profile (or the first profile), root folder /movies, monitored, search on add.
+        """
+        return await library.add_movie(tmdb_id, quality_profile, root_folder, search, minimum_availability)
+
+    @mcp.tool(annotations=_ADD)
+    async def add_series(
+        tvdb_id: Annotated[int, Field(gt=0, description="TVDB id from search_series.")],
+        quality_profile: Annotated[
+            str | None,
+            Field(description="Quality profile name or id. Omit to use the configured profile, or the lowest id."),
+        ] = None,
+        root_folder: Annotated[
+            str | None,
+            Field(
+                description="Sonarr root folder. Omit for /tv, or /anime when anime=true or series_type is anime."
+            ),
+        ] = None,
+        anime: Annotated[
+            bool,
+            Field(description="Request this as anime: series type anime and the /anime root folder."),
+        ] = False,
+        series_type: Annotated[
+            SeriesTypeName | None,
+            Field(description="standard, daily, or anime. Omit with anime=false for a normal series."),
+        ] = None,
+        monitor: Annotated[
+            MonitorMode,
+            Field(description="all monitors every episode. future monitors episodes that air from now on."),
+        ] = "all",
+        search: Annotated[bool, Field(description="Search indexers for missing episodes immediately.")] = True,
+    ) -> AddSeriesResult:
+        """Add a series to Sonarr and search for episodes.
+
+        Use the tvdb_id from search_series. If it is already in the library, nothing is added.
+        Defaults: series type standard, root folder /tv, monitor all, search on add.
+        For anime, set anime=true so Sonarr uses series type anime and the /anime root folder.
+        """
+        return await library.add_series(tvdb_id, quality_profile, root_folder, anime, series_type, monitor, search)
+
+    @mcp.tool(annotations=_READ)
+    async def list_quality_profiles(
+        source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
+    ) -> QualityProfileList:
+        """List Sonarr and Radarr quality profiles (id and name).
+
+        Pass one of these names or ids to add_movie or add_series. If a name is omitted when adding,
+        the server uses SONARR_QUALITY_PROFILE / RADARR_QUALITY_PROFILE, or the profile with the lowest id.
+        """
+        return await library.list_quality_profiles(source)
+
+    @mcp.tool(annotations=_READ)
+    async def list_root_folders(
+        source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
+    ) -> RootFolderList:
+        """List Sonarr and Radarr root folders, whether each is accessible, and free space.
+
+        Sonarr on this server has /tv for shows and /anime for anime. Radarr has /movies.
+        """
+        return await library.list_root_folders(source)
+
+    @mcp.tool(annotations=_READ)
+    async def get_queue(
+        source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
+    ) -> QueueSnapshot:
+        """Show the Sonarr and Radarr download queue with progress.
+
+        Each item includes status, percent complete, size left, time left, indexer, and any error.
+        An empty items list with no errors means nothing is downloading.
+        """
+        return await library.get_queue(source)
+
+    @mcp.tool(annotations=_READ)
+    async def get_calendar(
+        days: Annotated[
+            int,
+            Field(ge=1, le=30, description="How many days after today (UTC) to include."),
+        ] = 7,
+        source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
+    ) -> CalendarResult:
+        """Show upcoming monitored episodes and movie releases.
+
+        Covers today through the given number of days ahead, in UTC. Episodes include series title,
+        season, and episode. Movies include the release date Radarr is using.
+        """
+        return await library.get_calendar(days, source)
+
+    @mcp.tool(annotations=_READ)
+    async def get_title_status(
+        kind: Annotated[Literal["movie", "series"], Field(description="movie for Radarr, series for Sonarr.")],
+        tmdb_id: Annotated[int | None, Field(gt=0, description="TMDB id, for a movie.")] = None,
+        tvdb_id: Annotated[int | None, Field(gt=0, description="TVDB id, for a series.")] = None,
+        title: Annotated[
+            str | None,
+            Field(description="Title to look up when you do not have an id yet. Ids are more reliable."),
+        ] = None,
+    ) -> TitleStatus:
+        """Check whether a movie or series is in the library and how complete it is.
+
+        Prefer tmdb_id or tvdb_id from a search. A title that matches more than one result is returned
+        as candidates instead of guessing. In-library series include episode counts and percent downloaded.
+        In-library movies include whether a file exists, its quality, and size. Matching queue items are included.
+        """
+        return await library.get_title_status(kind, tmdb_id, tvdb_id, title)
+
+    return mcp
+
+
+def create_app(
+    settings: Settings,
+    *,
+    sonarr: ArrClient | None = None,
+    radarr: ArrClient | None = None,
+):
+    """ASGI app: token check, then stateless Streamable HTTP at /mcp."""
+    sonarr_client = sonarr or ArrClient("Sonarr", settings.sonarr_url, settings.sonarr_api_key)
+    radarr_client = radarr or ArrClient("Radarr", settings.radarr_url, settings.radarr_api_key)
+    server = build_server(settings, sonarr_client, radarr_client)
+    app = server.streamable_http_app(
+        streamable_http_path="/mcp",
+        json_response=True,
+        stateless_http=True,
+        host=settings.host,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=settings.allowed_hosts,
+            allowed_origins=settings.allowed_origins,
+        ),
+    )
+    app.add_middleware(BearerOrPathTokenMiddleware, token=settings.token)
+    return app

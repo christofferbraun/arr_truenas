@@ -31,6 +31,10 @@ services:
       - TZ=America/New_York
       - HTTPPROXY=on
       - SHADOWSOCKS=off
+      # Gluetun already accepts inbound on eth0 to this container's docker subnet
+      # (172.20.0.0/16), so arr-mcp can reach Sonarr :8989 and Radarr :7878 at
+      # 172.20.0.2 without FIREWALL_INPUT_PORTS. Outbound to the bridge and LAN
+      # stays on the line below.
       - FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24,172.20.0.0/16
     volumes:
       - /mnt/crucialssd/gluetun:/gluetun
@@ -149,7 +153,6 @@ services:
       - /mnt/crucialssd/cleanuparr:/config
       - /mnt/crucialssd/downloads:/downloads
     depends_on:
-    depends_on:
       gluetun:
         condition: service_healthy
       qbittorrent:
@@ -158,4 +161,44 @@ services:
         condition: service_started
       radarr:
         condition: service_started
+    restart: unless-stopped
+  # MCP server on arr_network, not inside Gluetun, so public ingress does not
+  # hairpin through Surfshark. No host port: the tunnel is the only ingress.
+  # Listens on http://172.20.0.20:8000 and serves MCP at /mcp.
+  arr-mcp:
+    image: ghcr.io/christofferbraun/arr-mcp:latest
+    container_name: arr-mcp
+    environment:
+      - TZ=America/New_York
+      - SONARR_URL=http://172.20.0.2:8989
+      - RADARR_URL=http://172.20.0.2:7878
+      - SONARR_API_KEY=INSERT_HERE
+      - RADARR_API_KEY=INSERT_HERE
+      - ARR_MCP_TOKEN=INSERT_HERE
+      - SONARR_ROOT_FOLDER=/tv
+      - SONARR_ANIME_ROOT_FOLDER=/anime
+      - RADARR_ROOT_FOLDER=/movies
+      - MCP_PUBLIC_HOST=plexrequest.christofferbraun.com
+      # Optional. Omit to use the quality profile with the lowest id.
+      # - SONARR_QUALITY_PROFILE=HD-1080p
+      # - RADARR_QUALITY_PROFILE=HD-1080p
+    networks:
+      arr_network:
+        ipv4_address: 172.20.0.20
+    restart: unless-stopped
+  # Token-based named tunnel. Create the tunnel and DNS route separately.
+  # Public hostname plexrequest.christofferbraun.com must ingress to
+  # http://172.20.0.20:8000 (this network's arr-mcp address, not the VPN).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=INSERT_HERE
+    networks:
+      arr_network:
+        ipv4_address: 172.20.0.21
+    depends_on:
+      arr-mcp:
+        condition: service_healthy
     restart: unless-stopped
