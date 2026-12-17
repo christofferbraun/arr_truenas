@@ -22,6 +22,7 @@ from arr_mcp.models import (
     AddSeriesResult,
     CalendarEntry,
     CalendarResult,
+    EpisodeInfo,
     MonitorSeasonsResult,
     MovieMatch,
     MovieSearch,
@@ -31,7 +32,6 @@ from arr_mcp.models import (
     HealthItem,
     HistoryEvent,
     HistoryResult,
-    IndexerFailure,
     IndexerInfo,
     IndexerStatusReport,
     QueueItem,
@@ -71,6 +71,8 @@ If the series is already in Sonarr and the user wants another season, call
 monitor_series_seasons. Do not add the series again.
 
 search_series and get_title_status include season numbers and episode counts.
+For a series already in Sonarr, get_title_status also lists each season's unmonitored
+episodes and the next airing episode.
 
 get_queue reports status, tracked_download_state, and error_message on every item.
 stalled is true for a stuck torrent, such as qBittorrent stalledDL or no seeds.
@@ -81,7 +83,9 @@ Only call it after the user explicitly confirms.
 If a search grabbed nothing, the queue is empty, or a series has no files, diagnose it
 before adding the title again. list_releases shows each release and why it was rejected
 (it can take up to 60 seconds). get_indexer_status shows search flags, anime category
-5070, indexer failures, and health warnings. get_history shows grabs, failures, and imports.
+5070, and health warnings. Sonarr and Radarr do not implement /api/v3/indexerstatus;
+indexer backoff is in the health list. A null sonarr or radarr indexer list means that
+app was not requested or its indexer call failed. get_history shows grabs, failures, and imports.
 grab_release downloads one listed release. Only call grab_release after the user explicitly confirms.
 
 If a title is already in the library, say so instead of adding it again.
@@ -689,7 +693,7 @@ class Library:
         )
 
     async def get_indexer_status(self, source: Source) -> IndexerStatusReport:
-        report = IndexerStatusReport()
+        report = IndexerStatusReport(source=source, message="")
         for name, client in self.clients(source):
             indexers, error = await _optional_get(client, "/api/v3/indexer")
             if error:
@@ -697,17 +701,13 @@ class Library:
             elif isinstance(indexers, list):
                 setattr(report, name, [_indexer_info(item) for item in indexers if isinstance(item, dict)])
             else:
-                report.errors.append(f"{client.name} indexer list was not a list")
-            failures, error = await _optional_get(client, "/api/v3/indexerstatus")
-            if error:
-                report.errors.append(error)
-            else:
-                setattr(report, f"{name}_failures", _indexer_failures(failures))
+                report.errors.append(f"{client.name} GET /api/v3/indexer returned a response that was not a list")
             health, error = await _optional_get(client, "/api/v3/health")
             if error:
                 report.errors.append(error)
             else:
                 setattr(report, f"{name}_health", _health_items(health))
+        report.message = _indexer_status_message(source, report.errors)
         return report
 
     async def get_history(
@@ -960,10 +960,34 @@ class Library:
         percent = stats.get("percentOfEpisodes")
         percent_value = float(percent) if isinstance(percent, (int, float)) and not isinstance(percent, bool) else None
         has_file = file_count > 0 if file_count is not None and present else None
+        seasons = _season_infos(record)
+        next_airing: EpisodeInfo | None = None
+        episode_note = ""
+        if present:
+            series_id = record.get("id")
+            if isinstance(series_id, int) and not isinstance(series_id, bool) and series_id > 0:
+                try:
+                    episodes = await self.sonarr.get("/api/v3/episode", {"seriesId": series_id})
+                except ToolError as exc:
+                    episode_note = f" Episode list failed: Sonarr GET /api/v3/episode: {exc}."
+                else:
+                    if isinstance(episodes, list):
+                        next_airing = _apply_episode_details(seasons, episodes)
+                    else:
+                        episode_note = (
+                            " Episode list failed: Sonarr GET /api/v3/episode returned a response that was not a list."
+                        )
         if present:
             got = file_count if file_count is not None else 0
             expected = episode_count if episode_count is not None else 0
             message = f"{_titled(title, year)} is in Sonarr with {got} of {expected} monitored episodes downloaded."
+            unmonitored = sum(len(season.unmonitored_episodes) for season in seasons)
+            if unmonitored:
+                message += f" {unmonitored} episodes are not monitored."
+            if next_airing is not None:
+                message += " " + _next_airing_phrase(next_airing)
+            if episode_note:
+                message += episode_note
         else:
             message = f"{_titled(title, year)} is not in Sonarr. search_series then add_series can request it."
         return TitleStatus(
@@ -984,7 +1008,8 @@ class Library:
             episode_count=episode_count if present else None,
             total_episode_count=total_count if present else None,
             percent_of_episodes=percent_value if present else None,
-            seasons=_season_infos(record),
+            seasons=seasons,
+            next_airing=next_airing,
             queue=queue,
             message=message,
         )
@@ -1225,6 +1250,76 @@ def _season_infos(series: dict[str, Any]) -> list[SeasonInfo]:
             )
         )
     return infos
+
+
+def _episode_info(record: dict[str, Any]) -> EpisodeInfo | None:
+    season = record.get("seasonNumber")
+    number = record.get("episodeNumber")
+    if isinstance(season, bool) or not isinstance(season, int):
+        return None
+    if isinstance(number, bool) or not isinstance(number, int):
+        return None
+    monitored = record.get("monitored")
+    return EpisodeInfo(
+        season_number=season,
+        episode_number=number,
+        title=_optional_str(record.get("title")),
+        air_date=_optional_str(record.get("airDateUtc") or record.get("airDate")),
+        monitored=monitored if isinstance(monitored, bool) else None,
+    )
+
+
+def _air_datetime(record: dict[str, Any]) -> datetime | None:
+    raw = record.get("airDateUtc") or record.get("airDate")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _apply_episode_details(seasons: list[SeasonInfo], episodes: list[Any]) -> EpisodeInfo | None:
+    by_season = {season.season_number: season for season in seasons}
+    next_airing: EpisodeInfo | None = None
+    next_when: datetime | None = None
+    now = datetime.now(timezone.utc)
+    for item in episodes:
+        if not isinstance(item, dict):
+            continue
+        info = _episode_info(item)
+        if info is None:
+            continue
+        if info.monitored is False:
+            season = by_season.get(info.season_number)
+            if season is None:
+                season = SeasonInfo(season_number=info.season_number)
+                seasons.append(season)
+                by_season[info.season_number] = season
+            season.unmonitored_episodes.append(info)
+        when = _air_datetime(item)
+        if when is not None and when >= now and (next_when is None or when < next_when):
+            next_when = when
+            next_airing = info
+    seasons.sort(key=lambda season: season.season_number)
+    for season in seasons:
+        season.unmonitored_episodes.sort(key=lambda episode: episode.episode_number)
+    return next_airing
+
+
+def _next_airing_phrase(episode: EpisodeInfo) -> str:
+    label = f"S{episode.season_number:02d}E{episode.episode_number:02d}"
+    if episode.title:
+        label = f"{label} {episode.title}"
+    when = f" on {episode.air_date}" if episode.air_date else ""
+    state = "unmonitored" if episode.monitored is False else "monitored"
+    return f"Next airing is {label}{when} ({state})."
 
 
 def _series_for_update(record: dict[str, Any]) -> dict[str, Any]:
@@ -1492,29 +1587,6 @@ def _indexer_info(record: dict[str, Any]) -> IndexerInfo:
     )
 
 
-def _indexer_failures(payload: Any) -> list[IndexerFailure]:
-    if not isinstance(payload, list):
-        return []
-    failures: list[IndexerFailure] = []
-    for record in payload:
-        if not isinstance(record, dict):
-            continue
-        indexer_id = _positive_int(record.get("indexerId"))
-        if indexer_id is None:
-            indexer_id = _positive_int(record.get("providerId"))
-        level = record.get("escalationLevel")
-        failures.append(
-            IndexerFailure(
-                indexer_id=indexer_id,
-                disabled_till=_optional_str(record.get("disabledTill")),
-                most_recent_failure=_optional_str(record.get("mostRecentFailure")),
-                initial_failure=_optional_str(record.get("initialFailure")),
-                escalation_level=level if isinstance(level, int) and not isinstance(level, bool) else None,
-            )
-        )
-    return failures
-
-
 def _health_items(payload: Any) -> list[HealthItem]:
     if not isinstance(payload, list):
         return []
@@ -1532,11 +1604,31 @@ def _health_items(payload: Any) -> list[HealthItem]:
     return items
 
 
+def _indexer_status_message(source: Source, errors: list[str]) -> str:
+    if source == "sonarr":
+        scope = "Queried Sonarr only. radarr is null because Radarr was not requested."
+    elif source == "radarr":
+        scope = "Queried Radarr only. sonarr is null because Sonarr was not requested."
+    else:
+        scope = "Queried Sonarr and Radarr."
+    gaps = (
+        "sonarr_failures and radarr_failures stay empty because Sonarr and Radarr do not implement "
+        "GET /api/v3/indexerstatus (that route returns HTTP 404). Indexer backoff is in sonarr_health "
+        "and radarr_health, from checks such as IndexerStatusCheck and IndexerLongTermStatusCheck."
+    )
+    if not errors:
+        return f"{scope} {gaps}"
+    return (
+        f"{scope} {gaps} Failed endpoints are named in errors. "
+        "Results from the other endpoints are still included."
+    )
+
+
 async def _optional_get(client: ArrClient, path: str) -> tuple[Any, str | None]:
     try:
         return await client.get(path), None
     except ToolError as exc:
-        return None, str(exc)
+        return None, f"{client.name} GET {path} failed: {exc}"
 
 
 def _history_result(app: Literal["sonarr", "radarr"], title: str, payload: Any) -> HistoryResult:
@@ -1753,12 +1845,15 @@ def build_server(settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> MC
     async def get_indexer_status(
         source: Annotated[Source, Field(description="sonarr, radarr, or both.")] = "both",
     ) -> IndexerStatusReport:
-        """Show indexer flags, categories, failure backoff, and health warnings.
+        """Show indexer flags, categories, and health warnings.
 
         Use this when a search returns nothing. enable_automatic_search must be true for an
         add to search that indexer, and enable_interactive_search must be true for list_releases.
-        Anime needs category 5070 in categories or anime_categories. failures are the
-        /api/v3/indexerstatus rows (disabled until, last failure). health is /api/v3/health.
+        Anime needs category 5070 in categories or anime_categories. health is GET /api/v3/health.
+        Sonarr and Radarr do not implement GET /api/v3/indexerstatus, so the failures lists stay
+        empty and indexer backoff is reported in health instead. source says which app was queried:
+        the other app is null because it was not requested, not because the call failed.
+        A failed indexer or health call is named in errors and does not clear the other results.
         """
         return await library.get_indexer_status(source)
 
@@ -1856,9 +1951,11 @@ def build_server(settings: Settings, sonarr: ArrClient, radarr: ArrClient) -> MC
 
         Prefer tmdb_id or tvdb_id from a search. A title that matches more than one result is returned
         as candidates instead of guessing. Series include season numbers and episode counts, whether or
-        not the show is already in the library. In-library series also include how many episode files
-        each season has. In-library movies include whether a file exists, its quality, and size.
-        Matching queue items are included.
+        not the show is already in the library. For a series already in Sonarr, each season lists
+        episodes that are not monitored (episode number, title, air date, monitored) and next_airing
+        is the soonest episode that has not aired yet. Use that to see why a monitored season can
+        still show fewer monitored episodes than its total, for example 35 of 37. In-library movies
+        include whether a file exists, its quality, and size. Matching queue items are included.
         """
         return await library.get_title_status(kind, tmdb_id, tvdb_id, title)
 
